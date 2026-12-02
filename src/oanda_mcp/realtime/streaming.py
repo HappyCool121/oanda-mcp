@@ -19,6 +19,10 @@ class StaleStream(StreamError):
     pass
 
 
+class StreamOverflow(StreamError):
+    """Staging is full: reconnect and resume from the durable checkpoint."""
+
+
 class StreamClosed(StreamError):
     pass
 

@@ -34,12 +34,20 @@ from oanda_mcp.realtime.listener import (
     acquire_lock,
     prepare_store,
 )
-from oanda_mcp.realtime.store import BindingMismatch, Store
+from oanda_mcp.realtime.store import BindingMismatch
 from oanda_mcp.realtime.streaming import ReadOnlyClient, StaleStream, StreamError
 from oanda_mcp.server import create_server
 
 from .conftest import ACCOUNT, BASE
-from .realtime_helpers import FakeClock, FakeResponse, FakeStreamHTTP, cancel, fill, heartbeat
+from .realtime_helpers import (
+    FakeClock,
+    FakeResponse,
+    FakeStreamHTTP,
+    cancel,
+    fill,
+    heartbeat,
+    store_at,
+)
 
 SETTINGS = Settings(api_token="fake-test-token", account_id="test-account")
 CHAT = "01b34d60-1ebe-4729-ad44-daea7f136783"
@@ -49,12 +57,12 @@ LIVE_TIME = "2999-01-01T00:00:00Z"
 
 @pytest.fixture
 async def env(tmp_path):
-    store = Store(tmp_path / "f.sqlite3")
+    store = store_at(tmp_path / "f.sqlite3")
     store.seed_default_subscription("anda", CHAT)
     store.set_meta("account_currency", "SGD")
     rest = ReadOnlyClient(SETTINGS)
     clock = FakeClock()
-    state = {"store": store, "rest": rest, "clock": clock, "sinceid": [], "tmp": tmp_path}
+    state = {"store": store, "rest": rest, "clock": clock, "pages": [], "tmp": tmp_path}
 
     def make(responses, checkpoint=100, **config):
         store.advance_checkpoint(checkpoint)
@@ -84,14 +92,33 @@ async def env(tmp_path):
     store.close()
 
 
-def sinceid_from(state, rows_fn):
-    def handler(request):
-        cursor = int(request.url.params["id"])
-        state["sinceid"].append(cursor)
-        rows, last = rows_fn(cursor)
-        return httpx.Response(200, json={"transactions": rows, "lastTransactionID": str(last)})
+def history_from(state, rows, last=None):
+    """OANDA history as the listener reads it: /summary (watermark), bounded idrange
+    pages, and per-ID lookups (404 when absent). `rows` may be changed later."""
 
-    return respx.get(BASE + ACCOUNT + "/transactions/sinceid").mock(side_effect=handler)
+    def summary(request):
+        ids = [int(r["id"]) for r in rows]
+        top = last if last is not None else max([100, *ids])
+        return httpx.Response(
+            200, json={"account": {"currency": "SGD", "lastTransactionID": str(top)}}
+        )
+
+    def idrange(request):
+        lo, hi = int(request.url.params["from"]), int(request.url.params["to"])
+        state["pages"].append((lo, hi))
+        page = [r for r in rows if lo <= int(r["id"]) <= hi]
+        return httpx.Response(200, json={"transactions": page})
+
+    def one(request):
+        tx_id = request.url.path.rsplit("/", 1)[-1]
+        for row in rows:
+            if row["id"] == tx_id:
+                return httpx.Response(200, json={"transaction": row})
+        return httpx.Response(404, json={})
+
+    respx.get(BASE + ACCOUNT + "/summary").mock(side_effect=summary)
+    respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(side_effect=idrange)
+    respx.get(url__regex=BASE + ACCOUNT + r"/transactions/\d+$").mock(side_effect=one)
 
 
 async def closed(listener):
@@ -113,7 +140,7 @@ async def test_p1_1_crash_during_cancel_lookup_never_loses_the_cancel(env):
         return httpx.Response(200, json={"order": {"id": "77", "type": "LIMIT_ORDER"}})
 
     respx.get(BASE + ACCOUNT + "/orders/77").mock(side_effect=slow_lookup)
-    sinceid_from(env, lambda cursor: ([], 100))
+    history_from(env, [], last=100)
     stream = FakeResponse(
         [
             cancel(101, 77, reason="CLIENT_REQUEST", time=LIVE_TIME),
@@ -140,7 +167,7 @@ async def test_p1_1_crash_during_cancel_lookup_never_loses_the_cancel(env):
         return_value=httpx.Response(200, json={"order": {"id": "77", "type": "LIMIT_ORDER"}})
     )
     rows = [cancel(101, 77, reason="CLIENT_REQUEST"), {"id": "102", "type": "DAILY_FINANCING"}]
-    sinceid_from(env, lambda cursor: ([r for r in rows if int(r["id"]) > cursor], 102))
+    history_from(env, rows)
     restarted = env["make"]([FakeResponse([])], group_window=0.0)
     await closed(restarted)
     await restarted.flush_ready()
@@ -154,7 +181,7 @@ async def test_p1_2_unresolved_gap_is_never_skipped(env):
     """Stream delivers 102 first; sinceid lags (empty page, lastTransactionID=102).
     102 must wait, and 101 must still be processed when it shows up."""
     store = env["store"]
-    sinceid_from(env, lambda cursor: ([], 102))
+    history_from(env, [], last=100)  # OANDA's history lags the stream
     stream = FakeResponse(
         [fill(102, trade="2", time=LIVE_TIME), heartbeat(102), fill(101, trade="1", time=LIVE_TIME)]
     )
@@ -163,83 +190,30 @@ async def test_p1_2_unresolved_gap_is_never_skipped(env):
     assert listener.highest_seen == 102
     env["clock"].advance(5)
     await listener.flush_ready()
-    ids = sorted(json.dumps(m["body"]).count("Transaction IDs") for m in store.queued_messages())
-    assert len(ids) == 2  # both 101 and 102 were forwarded, in order
+    subjects = [m["subject"] for m in store.queued_messages()]
+    fills = [s for s in subjects if "filled" in s]
+    assert len(fills) == 2  # both 101 and 102 were forwarded, in order
+    assert any("missing" in s for s in subjects)  # the temporary gap was reported
     assert store.checkpoint == 102
 
 
-async def test_p1_2_gap_waits_while_replay_returns_nothing(env):
+async def test_p1_2_gap_is_held_while_oanda_serves_nothing(env):
+    """Round 2 replaced automatic skipping: see tests/test_review_findings_2.py."""
     store = env["store"]
-    sinceid_from(env, lambda cursor: ([], 102))
+    history_from(env, [], last=102)
     listener = env["make"]([FakeResponse([fill(102, trade="2", time=LIVE_TIME), heartbeat(102)])])
     await closed(listener)
     assert listener.highest_seen == 100 and store.checkpoint == 100
     assert 102 in listener.buffer
-    assert store.get_meta("replay_gap").startswith("101-101")
-
-
-async def test_p1_2_gap_skipped_only_after_idrange_confirms_absence(env):
-    store = env["store"]
-    sinceid_from(env, lambda cursor: ([], 102))
-    idrange = respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(
-        return_value=httpx.Response(200, json={"transactions": []})
-    )
-    listener = env["make"]([])
-    listener.buffer[102] = fill(102, trade="2", time=LIVE_TIME)
-    listener.broker_last = 102
-    for _ in range(3):
-        env["clock"].advance(61)
-        listener.next_replay_at = 0
-        await listener.replay()
-    assert idrange.called
-    params = idrange.calls[-1].request.url.params
-    assert (params["from"], params["to"]) == ("101", "101")
-    assert listener.highest_seen == 102
-    assert store.get_meta("last_skipped_range") == "101-101 (absent)"
-
-
-async def test_p1_2_http_416_on_sinceid_falls_back_to_idrange(env):
-    store = env["store"]
-    respx.get(BASE + ACCOUNT + "/transactions/sinceid").mock(return_value=httpx.Response(416))
-    respx.get(BASE + ACCOUNT + "/summary").mock(
-        return_value=httpx.Response(
-            200, json={"account": {"currency": "SGD", "lastTransactionID": "101"}}
-        )
-    )
-    respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(
-        return_value=httpx.Response(200, json={"transactions": [fill(101)]})
-    )
-    listener = env["make"]([FakeResponse([])])
-    await closed(listener)
-    assert listener.highest_seen == 101
-    env["clock"].advance(5)
-    await listener.flush_ready()
-    assert store.queued_count() == 1
-
-
-async def test_p1_2_http_416_everywhere_reports_and_moves_on_instead_of_looping(env):
-    store = env["store"]
-    respx.get(BASE + ACCOUNT + "/transactions/sinceid").mock(return_value=httpx.Response(416))
-    respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(return_value=httpx.Response(416))
-    respx.get(BASE + ACCOUNT + "/summary").mock(
-        return_value=httpx.Response(
-            200, json={"account": {"currency": "SGD", "lastTransactionID": "150"}}
-        )
-    )
-    listener = env["make"]([FakeResponse([])])
-    await closed(listener)
-    assert store.checkpoint == 150 and listener.highest_seen == 150
-    (message,) = store.queued_messages()
-    assert "could not replay transactions 101-150" in message["subject"]
-    assert store.get_meta("last_skipped_range") == "101-150 (HTTP 416)"
+    assert store.open_gap()["from_id"] == 101
 
 
 # ------------------------------------------------------------------------------- P1-3
 async def test_p1_3_blocked_recipient_cannot_starve_a_healthy_one(tmp_path):
-    store = Store(tmp_path / "q.sqlite3")
+    store = store_at(tmp_path / "q.sqlite3")
     for i in range(200):
-        store.commit_group([], [("broken", None)], f"b{i}", "b", None)
-    store.commit_group([], [("healthy", None)], "h", "b", None)
+        store.commit_group([], [("broken", None)], f"b{i}", "b", None, "evt")
+    store.commit_group([], [("healthy", None)], "h", "b", None, "evt")
     attempts = []
 
     class Fake:
@@ -257,11 +231,11 @@ async def test_p1_3_blocked_recipient_cannot_starve_a_healthy_one(tmp_path):
 
 async def test_p1_3_full_outbox_stops_the_checkpoint_and_replays_later(env):
     store = env["store"]
-    store.max_outbox = 2
-    store.commit_group([], [("other", None)], "x1", "b", None)
-    store.commit_group([], [("other", None)], "x2", "b", None)
+    store.set_capacity(2)
+    store.commit_group([], [("other", None)], "x1", "b", None, "evt")
+    store.commit_group([], [("other", None)], "x2", "b", None, "evt")
     rows = [fill(101, trade="1"), fill(102, trade="2")]
-    sinceid_from(env, lambda cursor: ([r for r in rows if int(r["id"]) > cursor], 102))
+    history_from(env, rows)
     listener = env["make"]([FakeResponse([heartbeat(102)])])
     await closed(listener)
     assert store.checkpoint == 100 and listener.highest_seen == 100
@@ -271,7 +245,7 @@ async def test_p1_3_full_outbox_stops_the_checkpoint_and_replays_later(env):
 
     for message in store.queued_messages():  # delivery catches up
         store.delivered(message["id"])
-    store.max_outbox = 10
+    store.set_capacity(10)
     resumed = env["make"]([FakeResponse([])])
     await closed(resumed)
     env["clock"].advance(5)
@@ -281,17 +255,18 @@ async def test_p1_3_full_outbox_stops_the_checkpoint_and_replays_later(env):
 
 
 def test_p1_3_dedupe_table_is_bounded(tmp_path):
-    store = Store(tmp_path / "d.sqlite3")
+    store = store_at(tmp_path / "d.sqlite3")
     for i in range(1, 1001):
-        store.commit_group([i], [], "s", "b", i)
+        store.commit_group([i], [], "s", "b", i, "evt")
     assert store.sent_count() == 0
     store.close()
 
 
 async def test_p1_3_price_alert_is_stored_even_when_the_outbox_is_full(tmp_path):
-    store = Store(tmp_path / "a.sqlite3", max_outbox=1)
+    store = store_at(tmp_path / "a.sqlite3")
     store.seed_default_subscription("anda", CHAT)
-    store.commit_group([], [("anda", CHAT)], "filler", "b", None)
+    store.set_capacity(1)
+    store.commit_group([], [("anda", CHAT)], "filler", "b", None, "evt")
     store.add_alert("EUR_USD", "above", "1.1")
     watcher = PriceAlertWatcher(ListenerConfig(), store, None, None)
     watcher.refresh()
@@ -323,7 +298,7 @@ async def test_p2_1_only_a_valid_receipt_counts_as_delivered(code, out, ambiguou
 
 
 async def test_p2_1_ambiguous_outcome_is_kept_counted_and_messages_carry_event_ids(tmp_path):
-    store = Store(tmp_path / "r.sqlite3")
+    store = store_at(tmp_path / "r.sqlite3")
     store.commit_group([101], [("anda", None)], "s", "b", None, "oanda-tx-101")
 
     class Fake:
@@ -335,12 +310,11 @@ async def test_p2_1_ambiguous_outcome_is_kept_counted_and_messages_carry_event_i
     (row,) = store.queued_messages()
     assert row["ambiguous"] == 1 and row["event_id"] == "oanda-tx-101"
     assert store.backlog()[0]["ambiguous"] == 1
+    assert row["body"].startswith("event-id: oanda-tx-101\n")
     store.close()
     grouper = Grouper(2.0, FakeClock())
     grouper.add(classify(fill(101)))
-    from oanda_mcp.realtime.events import body_for
-
-    assert "Event ID: oanda-tx-101" in body_for(grouper.drain()[0], "SGD")
+    assert grouper.drain()[0].event_id == "oanda-tx-101"
 
 
 # ------------------------------------------------------------------------------- P2-2
@@ -350,8 +324,8 @@ def test_p2_2_backoff_never_overflows():
 
 
 async def test_p2_2_retry_is_scheduled_from_the_failure_time(tmp_path):
-    store = Store(tmp_path / "t.sqlite3")
-    store.commit_group([], [("anda", None)], "s", "b", None)
+    store = store_at(tmp_path / "t.sqlite3")
+    store.commit_group([], [("anda", None)], "s", "b", None, "evt")
     clock = FakeClock(start=1000)
 
     class Slow:
@@ -381,13 +355,7 @@ def test_p2_3_same_trade_far_apart_in_broker_time_stays_separate():
 
 async def test_p2_3_replayed_fill_and_streamed_linked_cancel_are_one_message(env):
     store = env["store"]
-    sinceid_from(
-        env,
-        lambda cursor: (
-            [fill(101, batch=101)] if cursor < 101 else [],
-            101,
-        ),
-    )
+    history_from(env, [fill(101, batch=101)], last=101)
     from .realtime_helpers import stop_loss_order
 
     listener = env["make"]([FakeResponse([cancel(102, 90, batch=101), heartbeat(102)])])
@@ -405,9 +373,9 @@ async def test_p2_4_watchdog_fires_even_while_replay_is_stuck(env):
 
     async def stuck(request):
         await hang.wait()
-        return httpx.Response(200, json={"transactions": [], "lastTransactionID": "100"})
+        return httpx.Response(200, json={"account": {"lastTransactionID": "100"}})
 
-    respx.get(BASE + ACCOUNT + "/transactions/sinceid").mock(side_effect=stuck)
+    respx.get(BASE + ACCOUNT + "/summary").mock(side_effect=stuck)
     listener = env["make"]([FakeResponse([heartbeat(100)], hang=True)], heartbeat_timeout=0.1)
     listener.clock = __import__("time").monotonic
     with pytest.raises(StaleStream):
@@ -417,7 +385,7 @@ async def test_p2_4_watchdog_fires_even_while_replay_is_stuck(env):
 
 async def test_p2_4_heartbeat_freshness_uses_oanda_time(env):
     store = env["store"]
-    sinceid_from(env, lambda cursor: ([], 100))
+    history_from(env, [], last=100)
     old = {"type": "HEARTBEAT", "lastTransactionID": "100", "time": "2026-01-01T09:00:00Z"}
     listener = env["make"]([FakeResponse([old])])
     await closed(listener)
@@ -428,15 +396,15 @@ async def test_p2_4_heartbeat_freshness_uses_oanda_time(env):
 
 # ------------------------------------------------------------------------------- P2-5
 def test_p2_5_expired_alert_cannot_fire_from_a_stale_cache(tmp_path):
-    store = Store(tmp_path / "e.sqlite3")
+    store = store_at(tmp_path / "e.sqlite3")
     store.seed_default_subscription("anda", CHAT)
     alert = store.add_alert(
         "EUR_USD", "above", "1.1", expires_at=datetime.now(UTC) + timedelta(hours=1)
     )
     watcher = PriceAlertWatcher(ListenerConfig(), store, None, None)
     watcher.refresh()  # cached while still active
-    past = (datetime.now(UTC) - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
-    store.db.execute("UPDATE alerts SET expires_at = ? WHERE id = ?", (past, alert["id"]))
+    past_ms = int((datetime.now(UTC) - timedelta(seconds=1)).timestamp() * 1000)
+    store.db.execute("UPDATE alerts SET expires_ms = ? WHERE id = ?", (past_ms, alert["id"]))
     fired = watcher.on_price(
         {"instrument": "EUR_USD", "bids": [{"price": "1.2"}], "asks": [{"price": "1.2"}]}
     )
@@ -447,16 +415,16 @@ def test_p2_5_expired_alert_cannot_fire_from_a_stale_cache(tmp_path):
 # ------------------------------------------------------------------------------- P2-6
 @pytest.mark.parametrize("note", ["bad\x00note", "esc\x1b[31mred", "bell\x07"])
 def test_p2_6_control_characters_in_notes_are_rejected(tmp_path, note):
-    store = Store(tmp_path / "n.sqlite3")
+    store = store_at(tmp_path / "n.sqlite3")
     with pytest.raises(ValueError, match="control characters"):
         store.add_alert("EUR_USD", "above", "1.1", note=note)
     store.close()
 
 
 async def test_p2_6_note_never_reaches_argv_and_bad_rows_do_not_block_others(tmp_path):
-    store = Store(tmp_path / "m.sqlite3")
-    store.commit_group([], [("broken", None)], "nul\x00subject", "b", None)
-    store.commit_group([], [("healthy", None)], "fine", "b", None)
+    store = store_at(tmp_path / "m.sqlite3")
+    store.commit_group([], [("broken", None)], "nul\x00subject", "b", None, "evt")
+    store.commit_group([], [("healthy", None)], "fine", "b", None, "evt")
 
     class Fake:
         async def send(self, bot, chat, subject, body):
@@ -476,15 +444,15 @@ async def test_p2_6_note_never_reaches_argv_and_bad_rows_do_not_block_others(tmp
 
 # ------------------------------------------------------------------------------- P2-7
 def test_p2_7_database_is_bound_to_environment_and_account(tmp_path):
-    store = Store(tmp_path / "b.sqlite3")
-    store.bind("practice", "account-a")
-    store.bind("practice", "account-a")  # same binding is fine
-    with pytest.raises(BindingMismatch):
-        store.bind("practice", "account-b")
-    with pytest.raises(BindingMismatch):
-        store.bind("live", "account-a")
+    path = tmp_path / "b.sqlite3"
+    store = store_at(path, binding=("practice", "account-a"))
     assert "account-a" not in store.binding  # only a hash is stored
     store.close()
+    store_at(path, binding=("practice", "account-a")).close()  # same binding is fine
+    with pytest.raises(BindingMismatch):
+        store_at(path, binding=("practice", "account-b"))
+    with pytest.raises(BindingMismatch):
+        store_at(path, binding=("live", "account-a"))
 
 
 def test_p2_7_only_one_listener_per_database(tmp_path):
@@ -498,9 +466,7 @@ def test_p2_7_only_one_listener_per_database(tmp_path):
 
 async def test_p2_7_mcp_alert_creation_rejects_another_account_or_live(broker, tmp_path):
     path = tmp_path / "bind.sqlite3"
-    store = Store(path)
-    store.bind("practice", "another-account")
-    store.close()
+    store_at(path, binding=("practice", "another-account")).close()
     app = create_server(broker.service.client.settings, store_path=path)
     args = {"instrument": "EUR_USD", "direction": "above", "price": "1.2"}
     with pytest.raises(Exception, match="different OANDA environment or account"):
@@ -518,6 +484,7 @@ def test_p2_8_status_first_does_not_seed_the_hardcoded_chat(tmp_path, monkeypatc
     with pytest.raises(SystemExit):
         cli.main(["status"])
     capsys.readouterr()
+    assert not path.exists()  # readers never create (or seed) a database
     config = ListenerConfig(db_path=path, default_bot="narwy", default_chat="chat-123")
     store = prepare_store(SETTINGS, config)
     assert [(s["bot"], s["chat_id"]) for s in store.list_subscriptions()] == [("narwy", "chat-123")]
@@ -539,13 +506,14 @@ def test_p3_1_exact_oanda_hours(when, expected):
 
 def test_p3_1_two_concurrent_checks_report_an_outage_once(tmp_path):
     path = tmp_path / "c.sqlite3"
-    first, second = Store(path), Store(path)
+    first, second = store_at(path), store_at(path)
     stamp = "2026-01-07T14:00:00Z"
     first.set_meta("last_heartbeat_at", stamp)
     now = datetime(2026, 1, 7, 15, 0, tzinfo=UTC)
     codes = [check_stale(first, now)[0], check_stale(second, now)[0]]
     assert sorted(codes) == [0, 1]
-    assert first.claim_outage(stamp) is False and second.claim_outage(stamp) is False
+    assert first.claim_incident("heartbeat", stamp) is False
+    assert second.claim_incident("heartbeat", stamp) is False
     first.close()
     second.close()
 

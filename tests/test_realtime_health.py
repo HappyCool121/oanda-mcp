@@ -6,8 +6,9 @@ import pytest
 
 from oanda_mcp.realtime import cli
 from oanda_mcp.realtime.health import check_stale, fx_market_open, listener_status
-from oanda_mcp.realtime.store import Store
 from oanda_mcp.server import create_server
+
+from .realtime_helpers import store_at
 
 # 2026-01-07 is a Wednesday (EST, UTC-5); 2026-07-08 a Wednesday (EDT, UTC-4).
 WEDNESDAY = datetime(2026, 1, 7, 15, 0, tzinfo=UTC)
@@ -42,7 +43,7 @@ def test_fx_market_hours(when, expected):
 
 @pytest.fixture
 def store(tmp_path):
-    store = Store(tmp_path / "h.sqlite3")
+    store = store_at(tmp_path / "h.sqlite3")
     yield store
     store.close()
 
@@ -57,7 +58,7 @@ def test_status_reports_everything(store):
         }
     )
     store.advance_checkpoint(120)
-    store.commit_group([1], [("anda", "c")], "s", "b", None)
+    store.commit_group([1], [("anda", "c")], "s", "b", None, "evt")
     store.add_alert("EUR_USD", "above", "2")
     status = listener_status(store, WEDNESDAY)
     assert status["connection_state"] == "connected"
@@ -71,7 +72,7 @@ def test_status_reports_everything(store):
 def test_check_stale_fresh_heartbeat_is_not_attention(store):
     store.set_meta("last_heartbeat_at", iso(WEDNESDAY - timedelta(seconds=30)))
     code, message = check_stale(store, WEDNESDAY)
-    assert code != 0 and "heartbeat fresh" in message
+    assert code != 0 and "all checks pass" in message
 
 
 def test_check_stale_alerts_once_per_outage(store):
@@ -112,7 +113,7 @@ def test_check_stale_never_started_alerts_once(store):
 def test_check_stale_cli_exit_codes(monkeypatch, tmp_path, capsys):
     path = tmp_path / "cli.sqlite3"
     monkeypatch.setenv("OANDA_LISTENER_DB", str(path))
-    store = Store(path)
+    store = store_at(path)
     store.set_meta("last_heartbeat_at", iso(datetime.now(UTC)))
     store.close()
     with pytest.raises(SystemExit) as exit_info:

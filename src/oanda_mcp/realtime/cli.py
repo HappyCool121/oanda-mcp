@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import sys
+from pathlib import Path
 
 from ..config import Settings
 from ..logging_utils import configure_logging
@@ -31,7 +32,7 @@ def command_run(args):
     configure_logging()
     logging.getLogger("oanda_mcp.realtime").setLevel(logging.INFO)
     from .listener import ListenerLocked, run_listener
-    from .store import BindingMismatch
+    from .store import CapacityError, StoreError
 
     async def main():
         stop = asyncio.Event()
@@ -43,13 +44,14 @@ def command_run(args):
 
     try:
         asyncio.run(main())
-    except (ListenerLocked, BindingMismatch) as exc:
+    except (ListenerLocked, StoreError, CapacityError) as exc:
         print(f"oanda-listener refuses to start: {exc}", file=sys.stderr)
         return 2
     return 0
 
 
 def open_store():
+    """Open an EXISTING database; readers never create one (or seed anything)."""
     from .config import db_path_from_env
     from .store import Store
 
@@ -60,8 +62,13 @@ def command_status(args):
     import json
 
     from .health import listener_status
+    from .store import StoreError
 
-    store = open_store()
+    try:
+        store = open_store()
+    except StoreError as exc:
+        print(json.dumps({"needs_attention": True, "error": str(exc)}, indent=2))
+        return 1
     try:
         print(json.dumps(listener_status(store), indent=2))
     finally:
@@ -71,19 +78,53 @@ def command_status(args):
 
 def command_check_stale(args):
     """For `orca automation ... --precheck`: exit 0 only when attention is needed."""
+    from .config import db_path_from_env
     from .health import check_stale
+    from .store import StoreError
 
     try:
         store = open_store()
-    except Exception as exc:  # noqa: BLE001 - an unreadable database needs attention
-        print(f"oanda-listener needs attention: cannot open its database ({type(exc).__name__})")
+    except StoreError as exc:
+        # No database to keep the once-per-outage key in: use a marker file beside it.
+        marker = Path(str(db_path_from_env()) + ".missing-reported")
+        if marker.exists():
+            print(f"still needs attention; already reported: {exc}")
+            return 1
+        marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        marker.touch()
+        print(f"oanda-listener needs attention: {exc}")
         return 0
     try:
+        Path(str(store.path) + ".missing-reported").unlink(missing_ok=True)
         code, message = check_stale(store)
     finally:
         store.close()
     print(message)
     return code
+
+
+def command_skip_gap(args):
+    """Operator decision: record that an open gap may be skipped. The listener applies it
+    on its next replay pass; nothing else ever skips a transaction."""
+    from .store import StoreError
+
+    try:
+        store = open_store()
+    except StoreError as exc:
+        print(f"skip-gap: {exc}", file=sys.stderr)
+        return 2
+    try:
+        store.authorize_skip(args.from_id, args.to_id)
+    except ValueError as exc:
+        print(f"skip-gap refused: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+    print(
+        f"Recorded: transactions {args.from_id}-{args.to_id} will be skipped by the listener "
+        "on its next replay pass. Events in that range will never be forwarded."
+    )
+    return 0
 
 
 def build_parser():
@@ -100,6 +141,12 @@ def build_parser():
         "check-stale",
         help="exit 0 only when the listener needs attention (once per outage)",
     ).set_defaults(func=command_check_stale)
+    skip = commands.add_parser(
+        "skip-gap", help="authorize skipping an open transaction gap (irreversible)"
+    )
+    skip.add_argument("--from", dest="from_id", type=int, required=True)
+    skip.add_argument("--to", dest="to_id", type=int, required=True)
+    skip.set_defaults(func=command_skip_gap)
     return parser
 
 

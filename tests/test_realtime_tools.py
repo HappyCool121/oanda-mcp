@@ -3,8 +3,9 @@ import json
 import pytest
 
 from oanda_mcp.realtime import cli
-from oanda_mcp.realtime.store import Store
 from oanda_mcp.server import create_server
+
+from .realtime_helpers import store_at
 
 
 async def call(app, name, args=None):
@@ -31,7 +32,7 @@ async def test_subscription_tools_round_trip(broker, tmp_path):
     removed = await call(app, "unsubscribe_events", {"subscription_id": sub["id"]})
     assert removed["removed"] is True
     # The listener sees the same database.
-    store = Store(path)
+    store = store_at(path)
     assert store.list_subscriptions() == []
     store.close()
     assert not broker.posted

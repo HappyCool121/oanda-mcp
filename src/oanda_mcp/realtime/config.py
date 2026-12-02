@@ -53,6 +53,9 @@ class ListenerConfig:
     delayed_after_seconds: float = 60.0
     delivery_timeout: float = 30.0
     max_outbox: int = 5000
+    replay_page: int = 500  # transactions per idrange page
+    staging_limit: int = 2000  # stream rows held in memory before reconnecting
+    gap_retry_seconds: float = 60.0
 
     @classmethod
     def from_env(cls):

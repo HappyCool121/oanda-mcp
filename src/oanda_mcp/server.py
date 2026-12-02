@@ -26,9 +26,18 @@ def create_server(settings: Settings | None = None, store_path=None):
     stores = {}
 
     def event_store() -> Store:
-        # Opened lazily so trading tools never touch the listener database.
+        # Opened lazily so trading tools never touch the listener database. It is
+        # created (or checked) bound to this server's environment and account, and the
+        # listener is practice-only, so a live server never touches it.
         if "store" not in stores:
-            stores["store"] = Store(store_path or db_path_from_env())
+            settings_now = service.client.settings
+            if settings_now.environment != "practice":
+                raise ValueError("Listener tools are practice-only (OANDA_ENV=practice)")
+            stores["store"] = Store(
+                store_path or db_path_from_env(),
+                binding=(settings_now.environment, settings_now.account_id),
+                create=True,
+            )
         return stores["store"]
 
     @asynccontextmanager
@@ -158,12 +167,7 @@ def create_server(settings: Settings | None = None, store_path=None):
         bot: str | None = None,
         chat_id: str | None = None,
     ) -> dict:
-        settings_now = service.client.settings
-        if settings_now.environment != "practice":
-            # The listener is practice-only; a live quote must never arm a practice alert.
-            raise ValueError("Price alerts are practice-only (OANDA_ENV=practice)")
         store = event_store()
-        store.check_binding(settings_now.environment, settings_now.account_id)
         spec, alias_note = await service.instruments.resolve(instrument)
         alert = store.add_alert(spec.name, direction, price, note, expires_at, bot, chat_id)
         result = {"alert": alert, "trigger_rule": TRIGGER_RULE, "alias_note": alias_note}

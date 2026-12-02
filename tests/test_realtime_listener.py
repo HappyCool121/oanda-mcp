@@ -7,7 +7,6 @@ import respx
 from oanda_mcp.config import Settings
 from oanda_mcp.realtime.config import ListenerConfig
 from oanda_mcp.realtime.listener import TransactionListener
-from oanda_mcp.realtime.store import Store
 from oanda_mcp.realtime.streaming import (
     Backoff,
     ReadOnlyClient,
@@ -27,6 +26,7 @@ from .realtime_helpers import (
     fill,
     heartbeat,
     stop_loss_order,
+    store_at,
 )
 
 SETTINGS = Settings(api_token="fake-test-token", account_id="test-account")
@@ -101,11 +101,11 @@ DEFAULT_CHAT = "01b34d60-1ebe-4729-ad44-daea7f136783"
 
 @pytest.fixture
 async def harness(tmp_path):
-    store = Store(tmp_path / "l.sqlite3")
+    store = store_at(tmp_path / "l.sqlite3")
     store.seed_default_subscription("anda", DEFAULT_CHAT)
     rest = ReadOnlyClient(SETTINGS)
     clock = FakeClock()
-    state = {"sleeps": [], "sinceid": []}
+    state = {"sleeps": [], "replays": [], "pages": []}
 
     def make(responses, checkpoint=100, **config):
         if checkpoint is not None:
@@ -138,15 +138,35 @@ async def harness(tmp_path):
     store.close()
 
 
-def mock_sinceid(state, transactions, page_size=2, last="auto"):
-    def handler(request):
-        cursor = int(request.url.params["id"])
-        state["sinceid"].append(cursor)
-        newer = [tx for tx in transactions if int(tx["id"]) > cursor][:page_size]
-        last_id = last if last != "auto" else max([cursor] + [int(t["id"]) for t in transactions])
-        return httpx.Response(200, json={"transactions": newer, "lastTransactionID": str(last_id)})
+def mock_sinceid(state, transactions, page_size=None, last="auto"):
+    """OANDA history as the listener reads it: /summary for the watermark, bounded
+    /transactions/idrange pages, and per-ID lookups (404 when absent)."""
 
-    return respx.get(BASE + ACCOUNT + "/transactions/sinceid").mock(side_effect=handler)
+    def summary(request):
+        state["replays"].append(len(state["pages"]))
+        ids = [int(t["id"]) for t in transactions] or [0]
+        last_id = last if last != "auto" else max([100, *ids])
+        return httpx.Response(
+            200, json={"account": {"currency": "SGD", "lastTransactionID": str(last_id)}}
+        )
+
+    def idrange(request):
+        lo, hi = int(request.url.params["from"]), int(request.url.params["to"])
+        state["pages"].append((lo, hi))
+        rows = [t for t in transactions if lo <= int(t["id"]) <= hi]
+        return httpx.Response(200, json={"transactions": rows})
+
+    def one(request):
+        tx_id = request.url.path.rsplit("/", 1)[-1]
+        for tx in transactions:
+            if tx["id"] == tx_id:
+                return httpx.Response(200, json={"transaction": tx})
+        return httpx.Response(404, json={})
+
+    respx.get(BASE + ACCOUNT + "/summary").mock(side_effect=summary)
+    respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(side_effect=idrange)
+    respx.get(url__regex=BASE + ACCOUNT + r"/transactions/\d+$").mock(side_effect=one)
+    return state["replays"]
 
 
 def subjects(store):
@@ -178,10 +198,10 @@ async def test_backfill_pages_sinceid_and_marks_delayed(harness):
         cancel(104, 101, batch=103),
         fill(105, trade="43", reason="STOP_LOSS_ORDER", pl="-0.5"),
     ]
-    mock_sinceid(harness, history, page_size=2)
-    listener = harness["make"]([FakeResponse([heartbeat(105)])])
+    mock_sinceid(harness, history)
+    listener = harness["make"]([FakeResponse([heartbeat(105)])], replay_page=2)
     await run_until_closed(listener)
-    assert harness["sinceid"][:3] == [100, 102, 104]
+    assert harness["pages"][:3] == [(101, 102), (103, 104), (105, 105)]
     store = harness["store"]
     assert store.checkpoint == 102  # held below the groups still inside their window
     await settle(harness, listener)
@@ -206,7 +226,9 @@ async def test_stream_repeats_and_backfilled_ids_are_skipped(harness):
 
 async def test_sent_ids_survive_a_restart(harness):
     store = harness["store"]
-    store.commit_group([101], [("anda", "c")], "already", "b", None)  # crashed before checkpoint
+    store.commit_group(
+        [101], [("anda", "c")], "already", "b", None, "evt"
+    )  # crashed before checkpoint
     mock_sinceid(harness, [fill(101), fill(102, trade="7")])
     listener = harness["make"]([FakeResponse([])])
     await run_until_closed(listener)
@@ -250,23 +272,24 @@ async def test_gap_in_stream_triggers_replay(harness):
 
     async def arrive():
         # Rows reach OANDA's history only after the connect-time replay ran.
-        while not harness["sinceid"]:
+        while not harness["replays"]:
             await asyncio.sleep(0.001)
         history.extend([fill(101, trade="1"), fill(102, trade="2")])
 
     stream = FakeResponse([arrive, fill(102, trade="2")])
     listener = harness["make"]([stream])
     await run_until_closed(listener)
-    assert harness["sinceid"][:2] == [100, 100]  # connect, then the gap at 102
+    assert len(harness["replays"]) >= 2  # connect, then again for the gap at 102
     await settle(harness, listener)
     assert len(subjects(harness["store"])) == 2
 
 
 async def test_heartbeat_ahead_of_us_triggers_replay(harness):
-    sinceid = mock_sinceid(harness, [])
+    replays = mock_sinceid(harness, [])
     listener = harness["make"]([FakeResponse([heartbeat(100), heartbeat(103)])])
     await run_until_closed(listener)
-    assert sinceid.call_count == 2
+    assert len(replays) == 2
+    assert harness["store"].open_gap()["from_id"] == 101  # OANDA served nothing: held
 
 
 async def test_reconnect_with_backoff_after_stale_or_errors(harness):
@@ -342,15 +365,25 @@ async def test_run_listener_end_to_end_delivers_and_stops(tmp_path, monkeypatch)
             return DeliveryResult(True, message_id="m1")
 
     monkeypatch.setattr(listener_module, "OrcaDelivery", FakeDelivery)
+    live_fill = fill(101, time="2999-01-01T00:00:00Z")
+    state = {"replays": [], "pages": []}
+    # Startup sees 100; afterwards OANDA's history also serves 101 (as it really would).
+    mock_sinceid(state, [live_fill])
     respx.get(BASE + ACCOUNT + "/summary").mock(
-        return_value=httpx.Response(
-            200, json={"account": {"currency": "SGD", "lastTransactionID": "100"}}
-        )
+        side_effect=[
+            httpx.Response(200, json={"account": {"currency": "SGD", "lastTransactionID": "100"}})
+            for _ in range(2)  # initialize, then the first replay pass
+        ]
+        + [
+            *[
+                httpx.Response(
+                    200, json={"account": {"currency": "SGD", "lastTransactionID": "101"}}
+                )
+                for _ in range(50)
+            ],
+        ]
     )
-    respx.get(BASE + ACCOUNT + "/transactions/sinceid").mock(
-        return_value=httpx.Response(200, json={"transactions": [], "lastTransactionID": "100"})
-    )
-    lines = [heartbeat(100), fill(101, time="2999-01-01T00:00:00Z"), heartbeat(101)]
+    lines = [heartbeat(100), live_fill, heartbeat(101)]
     respx.get(
         "https://stream-fxpractice.oanda.com/v3/accounts/test-account/transactions/stream"
     ).mock(
@@ -374,7 +407,7 @@ async def test_run_listener_end_to_end_delivers_and_stops(tmp_path, monkeypatch)
             "EUR/USD take-profit filled: 1 unit closed at 1.09009, +0.0040 SGD",
         )
     ]
-    store = Store(config.db_path)
+    store = store_at(config.db_path)
     assert store.checkpoint == 101 and store.queued_count() == 0
     assert store.get_meta("connection_state") == "stopped"
     assert store.binding and store.binding.startswith("practice:")

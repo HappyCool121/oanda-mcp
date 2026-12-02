@@ -247,11 +247,19 @@ class Grouper:
         self.clock = clock
         self.groups: list[Group] = []
 
-    def add(self, event: Event):
-        for group in self.groups:
-            if group.matches(event):
-                group.events.append(event)
-                return group
+    def candidates(self, event: Event) -> list[Group]:
+        return [group for group in self.groups if group.matches(event)]
+
+    def add(self, event: Event, separate: bool = False):
+        """Join the one matching group. With several candidates, prefer the one that
+        shares a trade; if none does, the event stays separate rather than guessing."""
+        matches = [] if separate else self.candidates(event)
+        if len(matches) > 1:
+            sharing = [g for g in matches if event.trade_ids & g.trade_ids]
+            matches = sharing if len(sharing) == 1 else []
+        if matches:
+            matches[0].events.append(event)
+            return matches[0]
         group = Group(opened_at=self.clock(), events=[event], window=self.window)
         self.groups.append(group)
         return group
@@ -402,7 +410,6 @@ def body_for(group: Group, currency: str | None) -> str:
     lines += [
         f"Trade IDs: {', '.join(trades) or 'n/a'}",
         f"Transaction IDs: {', '.join(str(i) for i in sorted(group.ids))}",
-        f"Event ID: {group.event_id} (stable; a repeat with the same ID is a resend)",
         f"Event time: {lead.time}",
         "Delivery: "
         + ("DELAYED (caught up after a reconnect or downtime)" if group.delayed else "live"),

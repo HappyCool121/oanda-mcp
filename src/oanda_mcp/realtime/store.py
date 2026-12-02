@@ -1,13 +1,18 @@
 """SQLite state shared by the listener and the MCP server (WAL, short transactions).
 
+There is no legacy state to migrate: a database is created once, with its schema
+version and its OANDA environment+account binding, in one write transaction. Any
+other schema version is refused with a clear error.
+
 Invariants the listener relies on:
 - `last_transaction_id` (the checkpoint) only moves forward, and only in the same SQLite
-  transaction that records every transaction at or below it as sent/queued or dropped.
-- `sent` holds only transaction IDs above the checkpoint (pruned on every advance), so it
-  is bounded by the listener's in-flight window.
-- The outbox is bounded by `max_outbox`. When it is full, transaction processing stops
-  (the checkpoint stops) so OANDA can replay later; price alerts, which cannot be
-  replayed, are still stored.
+  transaction that records every transaction at or below it as queued or dropped.
+- `sent` holds only transaction IDs above the checkpoint (pruned on every advance).
+- An open gap is never skipped automatically; only an operator-authorized skip moves
+  the checkpoint past it.
+- Fan-out is bounded by admission: subscriptions never outnumber the outbox capacity,
+  and active price alerts are capped, so one event or alert always fits.
+- Times that are compared (alert expiry, outbox age, incidents) are integer epoch ms.
 """
 
 import hashlib
@@ -23,55 +28,61 @@ from pathlib import Path
 
 from .config import valid_bot, valid_chat
 
+SCHEMA_VERSION = 1
 DEFAULT_MAX_OUTBOX = 5000
+MAX_ACTIVE_ALERTS = 50
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS sent (transaction_id INTEGER PRIMARY KEY, sent_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS subscriptions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bot TEXT NOT NULL,
-    chat_id TEXT,
-    event_kinds TEXT,
-    instruments TEXT,
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS outbox (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bot TEXT NOT NULL,
-    chat_id TEXT,
-    subject TEXT NOT NULL,
-    body TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at REAL NOT NULL DEFAULT 0,
-    last_error TEXT
-);
-CREATE TABLE IF NOT EXISTS alerts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    instrument TEXT NOT NULL,
-    direction TEXT NOT NULL CHECK (direction IN ('above', 'below')),
-    price TEXT NOT NULL,
-    note TEXT,
-    expires_at TEXT,
-    bot TEXT,
-    chat_id TEXT,
-    status TEXT NOT NULL DEFAULT 'active',
-    created_at TEXT NOT NULL,
-    closed_at TEXT,
-    trigger_bid TEXT,
-    trigger_ask TEXT,
-    trigger_time TEXT
-);
-CREATE INDEX IF NOT EXISTS alerts_status ON alerts (status, instrument);
-"""
-
-# Columns added after the first schema; added in place on older databases.
-OUTBOX_COLUMNS = {
-    "event_id": "TEXT",
-    "ambiguous": "INTEGER NOT NULL DEFAULT 0",
-}
+SCHEMA = [
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)",
+    "CREATE TABLE sent (transaction_id INTEGER PRIMARY KEY, sent_at TEXT NOT NULL)",
+    """CREATE TABLE subscriptions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bot TEXT NOT NULL,
+        chat_id TEXT,
+        event_kinds TEXT,
+        instruments TEXT,
+        created_at TEXT NOT NULL)""",
+    """CREATE TABLE outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bot TEXT NOT NULL,
+        chat_id TEXT,
+        event_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at REAL NOT NULL DEFAULT 0,
+        ambiguous INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT)""",
+    """CREATE TABLE alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        instrument TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('above', 'below')),
+        price TEXT NOT NULL,
+        note TEXT,
+        expires_at TEXT,
+        expires_ms INTEGER,
+        bot TEXT,
+        chat_id TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        closed_at TEXT,
+        trigger_bid TEXT,
+        trigger_ask TEXT,
+        trigger_time TEXT)""",
+    "CREATE INDEX alerts_status ON alerts (status, instrument)",
+    """CREATE TABLE gaps (
+        from_id INTEGER PRIMARY KEY,
+        to_id INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        opened_ms INTEGER NOT NULL,
+        skip_authorized_ms INTEGER,
+        closed_ms INTEGER,
+        resolution TEXT)""",
+    "CREATE TABLE incidents (condition TEXT PRIMARY KEY, outage_key TEXT NOT NULL)",
+]
 
 # Event kinds a subscription may filter on. Each forwarded message carries one or more.
 EVENT_KINDS = {
@@ -93,12 +104,30 @@ EVENT_KINDS = {
 ALERT_STATUSES = {"active", "triggered", "cancelled", "expired"}
 
 
-class BindingMismatch(RuntimeError):
+class StoreError(RuntimeError):
+    """The listener database is missing, or has a schema this code does not know."""
+
+
+class BindingMismatch(StoreError):
     """The database belongs to a different OANDA environment or account."""
+
+
+class CapacityError(ValueError):
+    """Admission refused: fan-out or active alerts would exceed the configured capacity."""
 
 
 def utcnow() -> str:
     return iso(datetime.now(UTC))
+
+
+def now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def to_ms(value: datetime) -> int:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return int(value.timestamp() * 1000)
 
 
 def iso(value: datetime) -> str:
@@ -125,110 +154,66 @@ def clean_text(value, limit, field):
     return text or None
 
 
-class AlertsMixin:
-    def add_alert(
-        self, instrument, direction, price, note=None, expires_at=None, bot=None, chat_id=None
-    ):
-        if direction not in {"above", "below"}:
-            raise ValueError("direction must be 'above' or 'below'")
-        try:
-            level = Decimal(str(price))
-        except InvalidOperation:
-            raise ValueError("price must be a number") from None
-        if not level.is_finite() or level <= 0:
-            raise ValueError("price must be positive")
-        if chat_id and not bot:
-            raise ValueError("chat_id needs a bot")
-        note = clean_text(note, 500, "note")
-        bot = valid_bot(bot) if bot else None
-        chat_id = valid_chat(chat_id)
-        expires = None
-        if expires_at is not None:
-            if isinstance(expires_at, str):
-                expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=UTC)
-            if expires_at <= datetime.now(UTC):
-                raise ValueError("expires_at must be in the future")
-            expires = iso(expires_at)
-        cursor = self.db.execute(
-            "INSERT INTO alerts (instrument, direction, price, note, expires_at, bot, chat_id, "
-            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (instrument, direction, str(level), note, expires, bot, chat_id, utcnow()),
-        )
-        return self.get_alert(cursor.lastrowid)
-
-    def get_alert(self, alert_id):
-        row = self.db.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
-        return dict(row) if row else None
-
-    def expire_alerts(self, now: datetime | None = None):
-        stamp = iso(now or datetime.now(UTC))
-        return self.db.execute(
-            "UPDATE alerts SET status = 'expired', closed_at = ? "
-            "WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
-            (stamp, stamp),
-        ).rowcount
-
-    def list_alerts(self, status="active"):
-        if status in (None, "all"):
-            rows = self.db.execute("SELECT * FROM alerts ORDER BY id").fetchall()
-        else:
-            if status not in ALERT_STATUSES:
-                raise ValueError(f"status must be one of {sorted(ALERT_STATUSES)} or all")
-            rows = self.db.execute(
-                "SELECT * FROM alerts WHERE status = ? ORDER BY id", (status,)
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def cancel_alert(self, alert_id):
-        return (
-            self.db.execute(
-                "UPDATE alerts SET status = 'cancelled', closed_at = ? "
-                "WHERE id = ? AND status = 'active'",
-                (utcnow(), alert_id),
-            ).rowcount
-            > 0
-        )
-
-    def trigger_alert(
-        self, alert_id, bid, ask, price_time, recipients, subject, body, now=None, event_id=None
-    ):
-        """Fire once: only the caller that flips an active, unexpired alert to 'triggered'
-        queues a message. Expiry is judged at processing time (`now`, wall clock).
-        The message is stored even when the outbox is full: a quote cannot be replayed."""
-        stamp = iso(now or datetime.now(UTC))
-        with self.transaction() as db:
-            changed = db.execute(
-                "UPDATE alerts SET status = 'triggered', closed_at = ?, trigger_bid = ?, "
-                "trigger_ask = ?, trigger_time = ? WHERE id = ? AND status = 'active' "
-                "AND (expires_at IS NULL OR expires_at > ?)",
-                (stamp, str(bid), str(ask), price_time, alert_id, stamp),
-            ).rowcount
-            if changed:
-                self.enqueue(db, recipients, subject, body, event_id)
-        return changed > 0
+def canonical(path: Path | str) -> Path:
+    """One spelling per database file: symlinks and '..' resolved."""
+    path = Path(path).expanduser()
+    return path.parent.resolve() / path.name
 
 
-class Store(AlertsMixin):
-    def __init__(self, path: Path | str, *, max_outbox: int = DEFAULT_MAX_OUTBOX):
-        """Opening never seeds a subscription; only the listener's startup does."""
-        path = Path(path)
-        if str(path) != ":memory:":
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+class Store:
+    def __init__(self, path: Path | str, *, binding=None, create=False):
+        """Open the listener database.
+
+        binding: (environment, account_id); checked against the database, and stored
+        when this call creates it. create=True creates a missing database (schema,
+        version and binding in one transaction); without it a missing database is an
+        error, so status checks never create or seed anything.
+        """
+        path = canonical(path)
         self.path = path
-        self.max_outbox = max_outbox
+        if not path.exists() and not create:
+            raise StoreError(f"no listener database at {path}; the listener has not started")
+        if create and binding is None:
+            raise StoreError("creating a listener database requires an environment binding")
+        if create:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA busy_timeout = 5000")
-        if str(path) != ":memory:":
-            self.db.execute("PRAGMA journal_mode = WAL")
-            os.chmod(path, 0o600)
-        self.db.executescript(SCHEMA)
-        existing = {row["name"] for row in self.db.execute("PRAGMA table_info(outbox)")}
-        for column, kind in OUTBOX_COLUMNS.items():
-            if column not in existing:
-                self.db.execute(f"ALTER TABLE outbox ADD COLUMN {column} {kind}")
+        self.db.execute("PRAGMA busy_timeout = 10000")
+        os.chmod(path, 0o600)
+        wanted = binding_for(*binding) if binding else None
+        with self.transaction() as db:
+            tables = {
+                row["name"]
+                for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            if not tables:
+                if not create:
+                    raise StoreError(f"no listener database at {path}")
+                for statement in SCHEMA:
+                    db.execute(statement)
+                self.set_meta("schema_version", SCHEMA_VERSION, db)
+                self.set_meta("binding", wanted, db)
+                self.set_meta("created_at", utcnow(), db)
+            else:
+                version = None
+                if "meta" in tables:
+                    row = db.execute(
+                        "SELECT value FROM meta WHERE key = 'schema_version'"
+                    ).fetchone()
+                    version = row["value"] if row else None
+                if version != str(SCHEMA_VERSION):
+                    raise StoreError(
+                        f"{path} has listener schema {version or 'unknown'}; this code needs "
+                        f"schema {SCHEMA_VERSION}. Move the old file aside and restart."
+                    )
+                current = db.execute("SELECT value FROM meta WHERE key = 'binding'").fetchone()
+                if wanted is not None and current["value"] != wanted:
+                    raise BindingMismatch(
+                        "This listener database belongs to a different OANDA environment or "
+                        "account. Use another OANDA_LISTENER_DB."
+                    )
+        self.db.execute("PRAGMA journal_mode = WAL")
 
     def close(self):
         self.db.close()
@@ -265,42 +250,54 @@ class Store(AlertsMixin):
         value = self.get_meta("last_transaction_id")
         return int(value) if value is not None else None
 
-    # binding ----------------------------------------------------------------------------
     @property
     def binding(self) -> str | None:
         return self.get_meta("binding")
 
-    def bind(self, environment: str, account_id: str):
-        """Claim this database for one environment and account, or refuse."""
-        wanted = binding_for(environment, account_id)
-        with self.transaction() as db:
-            current = self.get_meta("binding")
-            if current is None:
-                self.set_meta("binding", wanted, db)
-            elif current != wanted:
-                raise BindingMismatch(
-                    "This listener database belongs to a different OANDA environment or "
-                    "account. Use another OANDA_LISTENER_DB."
-                )
+    # capacity ---------------------------------------------------------------------------
+    @property
+    def max_outbox(self) -> int:
+        """The running listener's capacity (persisted at its startup)."""
+        return int(self.get_meta("max_outbox", DEFAULT_MAX_OUTBOX))
 
-    def check_binding(self, environment: str, account_id: str):
-        current = self.binding
-        if current is not None and current != binding_for(environment, account_id):
-            raise BindingMismatch(
-                "The oanda-listener on this database watches a different OANDA environment "
-                "or account than this MCP server."
-            )
+    def set_capacity(self, max_outbox: int):
+        with self.transaction() as db:
+            subscriptions = db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0]
+            if subscriptions > max_outbox:
+                raise CapacityError(
+                    f"{subscriptions} subscriptions exceed OANDA_LISTENER_MAX_OUTBOX="
+                    f"{max_outbox}; one event could never be queued. Raise the cap or "
+                    "remove subscriptions."
+                )
+            self.set_meta("max_outbox", int(max_outbox), db)
 
     # subscriptions ----------------------------------------------------------------------
+    def _insert_subscription(self, db, bot, chat_id, kinds=None, names=None):
+        count = db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0]
+        if count + 1 > self.max_outbox:
+            raise CapacityError(
+                f"a subscription beyond {self.max_outbox} (the outbox capacity) could make "
+                "one event's fan-out larger than the queue"
+            )
+        return db.execute(
+            "INSERT INTO subscriptions (bot, chat_id, event_kinds, instruments, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                bot,
+                chat_id,
+                json.dumps(kinds) if kinds else None,
+                json.dumps(names) if names else None,
+                utcnow(),
+            ),
+        ).lastrowid
+
     def seed_default_subscription(self, bot, chat_id):
         """Seed once per database; an unsubscribed default is never re-added."""
+        bot, chat_id = valid_bot(bot), valid_chat(chat_id)
         with self.transaction() as db:
             if self.get_meta("default_subscription_seeded") is not None:
                 return False
-            db.execute(
-                "INSERT INTO subscriptions (bot, chat_id, created_at) VALUES (?, ?, ?)",
-                (valid_bot(bot), valid_chat(chat_id), utcnow()),
-            )
+            self._insert_subscription(db, bot, chat_id)
             self.set_meta("default_subscription_seeded", utcnow(), db)
         return True
 
@@ -313,18 +310,9 @@ class Store(AlertsMixin):
                 f"Unknown event kinds {sorted(unknown)}; choose from {sorted(EVENT_KINDS)}"
             )
         names = sorted({name.strip().upper() for name in instruments or [] if name.strip()})
-        cursor = self.db.execute(
-            "INSERT INTO subscriptions (bot, chat_id, event_kinds, instruments, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                bot,
-                chat_id,
-                json.dumps(kinds) if kinds else None,
-                json.dumps(names) if names else None,
-                utcnow(),
-            ),
-        )
-        return self.get_subscription(cursor.lastrowid)
+        with self.transaction() as db:
+            row_id = self._insert_subscription(db, bot, chat_id, kinds, names)
+        return self.get_subscription(row_id)
 
     @staticmethod
     def _subscription(row):
@@ -354,15 +342,17 @@ class Store(AlertsMixin):
             > 0
         )
 
-    def recipients(self, kinds: set[str], instruments: set[str]):
-        """Subscriptions whose filters match; each (bot, chat) appears once."""
+    def recipients(self, kinds: set[str], instruments: set[str], every=False):
+        """Subscriptions whose filters match (every=True ignores filters, for listener
+        incidents); each (bot, chat) appears once."""
         seen, matched = set(), []
         for sub in self.list_subscriptions():
-            if sub["event_kinds"] and not kinds & set(sub["event_kinds"]):
-                continue
-            # Account-wide events (no instrument, e.g. margin calls) pass instrument filters.
-            if sub["instruments"] and instruments and not instruments & set(sub["instruments"]):
-                continue
+            if not every:
+                if sub["event_kinds"] and not kinds & set(sub["event_kinds"]):
+                    continue
+                # Account-wide events (no instrument) pass instrument filters.
+                if sub["instruments"] and instruments and not instruments & set(sub["instruments"]):
+                    continue
             key = (sub["bot"], sub["chat_id"])
             if key not in seen:
                 seen.add(key)
@@ -380,18 +370,22 @@ class Store(AlertsMixin):
         ).fetchall()
         return {row["transaction_id"] for row in rows}
 
-    def enqueue(self, db, recipients, subject, body, event_id=None):
+    def enqueue(self, db, recipients, subject, body, event_id):
+        """Every body starts with a fixed machine-readable line: `event-id: <id>`."""
+        if not event_id:
+            raise TypeError("every queued message needs a stable event id")
+        stamp, ms = utcnow(), now_ms()
         for bot, chat_id in recipients:
             db.execute(
-                "INSERT INTO outbox (bot, chat_id, subject, body, created_at, event_id) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (bot, chat_id, subject, body, utcnow(), event_id),
+                "INSERT INTO outbox (bot, chat_id, event_id, subject, body, created_at, "
+                "created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (bot, chat_id, event_id, subject, f"event-id: {event_id}\n{body}", stamp, ms),
             )
 
     def outbox_room(self) -> int:
         return self.max_outbox - self.queued_count()
 
-    def commit_group(self, transaction_ids, recipients, subject, body, checkpoint, event_id=None):
+    def commit_group(self, transaction_ids, recipients, subject, body, checkpoint, event_id):
         """Queue a message, mark its transactions sent and move the checkpoint, atomically."""
         with self.transaction() as db:
             self.enqueue(db, recipients, subject, body, event_id)
@@ -407,6 +401,7 @@ class Store(AlertsMixin):
         current = self.checkpoint
         if current is None or int(checkpoint) > current:
             self.set_meta("last_transaction_id", int(checkpoint), db)
+            self.set_meta("checkpoint_ms", now_ms(), db)
             # IDs at or below the checkpoint are never processed again.
             db.execute("DELETE FROM sent WHERE transaction_id <= ?", (int(checkpoint),))
 
@@ -422,8 +417,7 @@ class Store(AlertsMixin):
         return [dict(row) for row in rows]
 
     def due_heads(self, now=None):
-        """The oldest queued row of each recipient, if it is due. Per-recipient order is
-        kept, and one blocked recipient never hides another's messages."""
+        """The oldest queued row of each recipient, if it is due."""
         now = time.time() if now is None else now
         rows = self.db.execute(
             "SELECT o.* FROM outbox o JOIN (SELECT MIN(id) AS id FROM outbox "
@@ -448,7 +442,8 @@ class Store(AlertsMixin):
 
     def oldest_queued(self):
         row = self.db.execute(
-            "SELECT created_at, attempts, last_error FROM outbox ORDER BY id LIMIT 1"
+            "SELECT id, created_at, created_ms, attempts, last_error FROM outbox "
+            "ORDER BY id LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
 
@@ -460,17 +455,169 @@ class Store(AlertsMixin):
         ).fetchall()
         return [dict(row) for row in rows]
 
-    # check-stale marker -----------------------------------------------------------------
-    def claim_outage(self, outage: str) -> bool:
-        """Atomically record that `outage` was reported; False if already reported."""
+    # gaps -------------------------------------------------------------------------------
+    def open_gap(self):
+        row = self.db.execute(
+            "SELECT * FROM gaps WHERE closed_ms IS NULL ORDER BY from_id LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
+
+    def open_gap_range(self, from_id, to_id, reason):
+        """Record an unresolved gap (idempotent per start ID). Returns True if new."""
         with self.transaction() as db:
-            if self.get_meta("stale_alerted_for") == outage:
+            existing = db.execute(
+                "SELECT to_id FROM gaps WHERE from_id = ? AND closed_ms IS NULL", (from_id,)
+            ).fetchone()
+            if existing:
+                if to_id > existing["to_id"]:
+                    db.execute("UPDATE gaps SET to_id = ? WHERE from_id = ?", (to_id, from_id))
                 return False
-            self.set_meta("stale_alerted_for", outage, db)
+            db.execute(
+                "INSERT OR REPLACE INTO gaps (from_id, to_id, reason, opened_ms) "
+                "VALUES (?, ?, ?, ?)",
+                (from_id, to_id, reason, now_ms()),
+            )
         return True
 
-    def clear_outage_unless(self, outage: str):
+    def close_gap(self, from_id, resolution):
+        self.db.execute(
+            "UPDATE gaps SET closed_ms = ?, resolution = ? WHERE from_id = ? AND closed_ms IS NULL",
+            (now_ms(), resolution, from_id),
+        )
+
+    def authorize_skip(self, from_id, to_id):
+        """Operator decision (`oanda-listener skip-gap`). Only an open gap that starts
+        right after the checkpoint can be skipped, and only through its own end."""
         with self.transaction() as db:
-            current = self.get_meta("stale_alerted_for")
-            if current is not None and current != outage:
-                self.set_meta("stale_alerted_for", None, db)
+            gap = db.execute(
+                "SELECT * FROM gaps WHERE closed_ms IS NULL ORDER BY from_id LIMIT 1"
+            ).fetchone()
+            if gap is None:
+                raise ValueError("there is no open gap to skip")
+            if int(from_id) != gap["from_id"] or not gap["from_id"] <= int(to_id) <= gap["to_id"]:
+                raise ValueError(
+                    f"the open gap is {gap['from_id']}-{gap['to_id']}; skip must start at "
+                    f"{gap['from_id']} and end inside it"
+                )
+            db.execute(
+                "UPDATE gaps SET skip_authorized_ms = ?, to_id = ? WHERE from_id = ?",
+                (now_ms(), int(to_id), gap["from_id"]),
+            )
+
+    # incidents (check-stale once-per-outage keys) ---------------------------------------
+    def claim_incident(self, condition: str, outage_key: str) -> bool:
+        """Atomically record that this outage of `condition` was reported."""
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT outage_key FROM incidents WHERE condition = ?", (condition,)
+            ).fetchone()
+            if row and row["outage_key"] == outage_key:
+                return False
+            db.execute(
+                "INSERT INTO incidents (condition, outage_key) VALUES (?, ?) "
+                "ON CONFLICT(condition) DO UPDATE SET outage_key = excluded.outage_key",
+                (condition, outage_key),
+            )
+        return True
+
+    def clear_incident(self, condition: str):
+        self.db.execute("DELETE FROM incidents WHERE condition = ?", (condition,))
+
+    # alerts -----------------------------------------------------------------------------
+    def add_alert(
+        self, instrument, direction, price, note=None, expires_at=None, bot=None, chat_id=None
+    ):
+        if direction not in {"above", "below"}:
+            raise ValueError("direction must be 'above' or 'below'")
+        try:
+            level = Decimal(str(price))
+        except InvalidOperation:
+            raise ValueError("price must be a number") from None
+        if not level.is_finite() or level <= 0:
+            raise ValueError("price must be positive")
+        if chat_id and not bot:
+            raise ValueError("chat_id needs a bot")
+        note = clean_text(note, 500, "note")
+        bot = valid_bot(bot) if bot else None
+        chat_id = valid_chat(chat_id)
+        expires, expires_ms = None, None
+        if expires_at is not None:
+            if isinstance(expires_at, str):
+                expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            expires_ms = to_ms(expires_at)
+            if expires_ms <= now_ms():
+                raise ValueError("expires_at must be in the future")
+            expires = iso(expires_at)
+        with self.transaction() as db:
+            active = db.execute("SELECT COUNT(*) FROM alerts WHERE status = 'active'").fetchone()
+            if active[0] >= MAX_ACTIVE_ALERTS:
+                raise CapacityError(
+                    f"at most {MAX_ACTIVE_ALERTS} active price alerts (they cannot be replayed, "
+                    "so their messages are stored even when the outbox is full)"
+                )
+            row_id = db.execute(
+                "INSERT INTO alerts (instrument, direction, price, note, expires_at, "
+                "expires_ms, bot, chat_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    instrument,
+                    direction,
+                    str(level),
+                    note,
+                    expires,
+                    expires_ms,
+                    bot,
+                    chat_id,
+                    utcnow(),
+                ),
+            ).lastrowid
+        return self.get_alert(row_id)
+
+    def get_alert(self, alert_id):
+        row = self.db.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+        return dict(row) if row else None
+
+    def expire_alerts(self, now: datetime | None = None):
+        moment = to_ms(now) if now else now_ms()
+        return self.db.execute(
+            "UPDATE alerts SET status = 'expired', closed_at = ? "
+            "WHERE status = 'active' AND expires_ms IS NOT NULL AND expires_ms <= ?",
+            (utcnow(), moment),
+        ).rowcount
+
+    def list_alerts(self, status="active"):
+        if status in (None, "all"):
+            rows = self.db.execute("SELECT * FROM alerts ORDER BY id").fetchall()
+        else:
+            if status not in ALERT_STATUSES:
+                raise ValueError(f"status must be one of {sorted(ALERT_STATUSES)} or all")
+            rows = self.db.execute(
+                "SELECT * FROM alerts WHERE status = ? ORDER BY id", (status,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def cancel_alert(self, alert_id):
+        return (
+            self.db.execute(
+                "UPDATE alerts SET status = 'cancelled', closed_at = ? "
+                "WHERE id = ? AND status = 'active'",
+                (utcnow(), alert_id),
+            ).rowcount
+            > 0
+        )
+
+    def trigger_alert(self, alert_id, bid, ask, price_time, recipients, subject, body, now=None):
+        """Fire once. Expiry is compared in integer milliseconds, with the processing time
+        taken AFTER the write lock is held (`now` overrides it only in tests). The message
+        is stored even when the outbox is full: a quote cannot be replayed, and active
+        alerts are capped at MAX_ACTIVE_ALERTS instead."""
+        with self.transaction() as db:
+            moment = to_ms(now) if now is not None else now_ms()
+            changed = db.execute(
+                "UPDATE alerts SET status = 'triggered', closed_at = ?, trigger_bid = ?, "
+                "trigger_ask = ?, trigger_time = ? WHERE id = ? AND status = 'active' "
+                "AND (expires_ms IS NULL OR expires_ms > ?)",
+                (utcnow(), str(bid), str(ask), price_time, alert_id, moment),
+            ).rowcount
+            if changed:
+                self.enqueue(db, recipients, subject, body, f"oanda-alert-{alert_id}")
+        return changed > 0

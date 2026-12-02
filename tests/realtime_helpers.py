@@ -119,3 +119,13 @@ class FakeStreamHTTP:
 
     async def aclose(self):
         pass
+
+
+BINDING = ("practice", "test-account")
+
+
+def store_at(path, binding=BINDING):
+    """Create (or reopen) a listener database bound like the test settings."""
+    from oanda_mcp.realtime.store import Store
+
+    return Store(path, binding=binding, create=True)

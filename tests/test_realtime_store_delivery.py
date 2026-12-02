@@ -13,12 +13,13 @@ from oanda_mcp.realtime.delivery import (
     deliver_due,
     retry_delay,
 )
-from oanda_mcp.realtime.store import Store
+
+from .realtime_helpers import store_at
 
 
 @pytest.fixture
 def store(tmp_path):
-    store = Store(tmp_path / "db" / "listener.sqlite3")
+    store = store_at(tmp_path / "db" / "listener.sqlite3")
     store.seed_default_subscription("anda", DEFAULT_CHAT)
     yield store
     store.close()
@@ -26,7 +27,7 @@ def store(tmp_path):
 
 def test_default_anda_subscription_seeded_once(tmp_path):
     path = tmp_path / "listener.sqlite3"
-    store = Store(path)
+    store = store_at(path)
     assert store.list_subscriptions() == []  # opening alone never seeds
     assert store.seed_default_subscription("anda", DEFAULT_CHAT) is True
     (sub,) = store.list_subscriptions()
@@ -34,7 +35,7 @@ def test_default_anda_subscription_seeded_once(tmp_path):
     assert sub["event_kinds"] is None and sub["instruments"] is None
     store.remove_subscription(sub["id"])
     store.close()
-    store = Store(path)
+    store = store_at(path)
     assert store.seed_default_subscription("anda", DEFAULT_CHAT) is False
     assert store.list_subscriptions() == []  # an unsubscribed default stays removed
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
@@ -69,7 +70,7 @@ def test_subscription_validation(store, kwargs):
 
 
 def test_commit_group_is_atomic_and_marks_sent(store):
-    store.commit_group([5, 6], [("anda", "c1"), ("narwy", None)], "s", "b", 4)
+    store.commit_group([5, 6], [("anda", "c1"), ("narwy", None)], "s", "b", 4, "evt")
     assert store.already_sent([5, 6, 7]) == {5, 6}
     assert store.checkpoint == 4
     assert store.queued_count() == 2
@@ -150,9 +151,9 @@ def test_retry_delay_backoff():
 
 
 async def test_queue_retries_with_backoff_and_never_drops(store):
-    store.commit_group([1], [("anda", "c1")], "first", "b1", 1)
-    store.commit_group([2], [("anda", "c1")], "second", "b2", 2)
-    store.commit_group([3], [("narwy", None)], "other", "b3", 3)
+    store.commit_group([1], [("anda", "c1")], "first", "b1", 1, "evt")
+    store.commit_group([2], [("anda", "c1")], "second", "b2", 2, "evt")
+    store.commit_group([3], [("narwy", None)], "other", "b3", 3, "evt")
     calls = []
     up = {"anda": False, "narwy": True}
 
@@ -187,9 +188,9 @@ async def test_queue_retries_with_backoff_and_never_drops(store):
 
 async def test_queue_survives_restart(tmp_path):
     path = tmp_path / "q.sqlite3"
-    store = Store(path)
-    store.commit_group([1], [("anda", "c1")], "s", "b", 1)
+    store = store_at(path)
+    store.commit_group([1], [("anda", "c1")], "s", "b", 1, "evt")
     store.close()
-    store = Store(path)
+    store = store_at(path)
     assert store.queued_count() == 1
     store.close()

@@ -2,7 +2,9 @@
 
 Delivery is AT-LEAST-ONCE. Orca's `--retry-request` is documented only for re-issuing a
 request Orca already reported an ID for, so a send that timed out or crashed is resent as
-a new request; receivers can spot a repeat by the stable "Event ID" in every body.
+a new request. Every body starts with a fixed line `event-id: <id>`, so a receiver can
+recognise a repeat, but the same event may still start more than one bot turn. That is
+acceptable because receiving bots only inform and never trade on an event.
 
 Proven from outside any Orca terminal (launchd-like `env -i`):
     orca orchestration send --from oanda-listener --to bot:<name> [--chat <id>]
@@ -78,34 +80,41 @@ class DeliveryResult:
     error: str | None = None
     # True when Orca may have accepted the message even though we saw no valid receipt
     # (timeout, crash, unreadable output). Retrying then can repeat the message:
-    # delivery is at-least-once, and each body carries a stable "Event ID".
+    # delivery is at-least-once, and each body starts with `event-id: <id>`.
     ambiguous: bool = False
     message_id: str | None = None
 
 
-def parse_receipt(out: str) -> str | None:
-    """The Orca message id from a valid `--json` success receipt, else None."""
+def _json(out):
     try:
-        parsed = json.loads(out)
+        return json.loads(out)
     except (ValueError, TypeError):
         return None
+
+
+def parse_receipt(out: str) -> str | None:
+    """The Orca message id from a valid `--json` success receipt, else None. Every
+    field is type-checked: anything unexpected is not a receipt."""
+    parsed = _json(out)
     if not isinstance(parsed, dict) or parsed.get("ok") is not True:
         return None
-    message_id = (parsed.get("result") or {}).get("messageId")
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        return None
+    message_id = result.get("messageId")
     if isinstance(message_id, str) and message_id.strip():
         return message_id
     return None
 
 
 def refusal_code(out: str) -> str | None:
-    try:
-        parsed = json.loads(out)
-    except (ValueError, TypeError):
+    """A well-formed refusal (`ok: false`): Orca definitely did not take the message."""
+    parsed = _json(out)
+    if not isinstance(parsed, dict) or parsed.get("ok") is not False:
         return None
-    if isinstance(parsed, dict) and parsed.get("ok") is False:
-        error = parsed.get("error") or {}
-        return str(error.get("code") or "orca refused")[:100]
-    return None
+    error = parsed.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    return str(code)[:100] if isinstance(code, str) and code else "orca refused"
 
 
 class OrcaDelivery:

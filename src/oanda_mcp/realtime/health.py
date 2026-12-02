@@ -44,13 +44,95 @@ def _process_alive(pid: str | None) -> bool | None:
     return True
 
 
+def attention_minutes() -> float:
+    try:
+        return max(1.0, float(os.environ.get("OANDA_LISTENER_ATTENTION_MINUTES") or 10))
+    except ValueError:
+        return 10.0
+
+
+def _int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def conditions(store: Store, now: datetime) -> list[tuple[str, str, str]]:
+    """Active attention conditions as (condition, outage_key, description). Each has its
+    own key, so each outage is reported once and a new outage is reported again."""
+    found = []
+    now_ms = int(now.timestamp() * 1000)
+    limit_ms = attention_minutes() * 60_000
+    minutes = f"{attention_minutes():g} min"
+
+    heartbeat = store.get_meta("last_heartbeat_at")
+    age = _age(heartbeat, now)
+    if fx_market_open(now) and (age is None or age > STALE_AFTER_SECONDS):
+        silence = f"for {age:.0f}s" if age is not None else "recorded yet"
+        found.append(
+            (
+                "heartbeat",
+                heartbeat or "never",
+                f"no OANDA heartbeat {silence} while the FX market is open",
+            )
+        )
+
+    gap = store.open_gap()
+    if gap is not None:
+        found.append(
+            (
+                "gap",
+                str(gap["from_id"]),
+                f"transaction gap {gap['from_id']}-{gap['to_id']} held open ({gap['reason']}); "
+                f"resolve or run oanda-listener skip-gap --from {gap['from_id']} "
+                f"--to {gap['to_id']}",
+            )
+        )
+
+    checkpoint = store.checkpoint
+    broker = _int(store.get_meta("oanda_last_transaction_id"))
+    moved = _int(store.get_meta("checkpoint_ms"))
+    if broker is not None and checkpoint is not None and broker > checkpoint:
+        if moved is None or now_ms - moved > limit_ms:
+            found.append(
+                (
+                    "lag",
+                    str(checkpoint),
+                    f"cursor stuck {broker - checkpoint} transactions behind OANDA "
+                    f"(at {checkpoint}) for over {minutes}",
+                )
+            )
+
+    oldest = store.oldest_queued()
+    if oldest and now_ms - oldest["created_ms"] > limit_ms:
+        found.append(
+            (
+                "backlog",
+                str(oldest["id"]),
+                f"outbox backlog: {store.queued_count()} message(s), oldest undelivered for "
+                f"over {minutes} (last error: {oldest['last_error'] or 'none'})",
+            )
+        )
+
+    since = _int(store.get_meta("replay_error_since_ms"))
+    if since is not None and now_ms - since > limit_ms:
+        found.append(
+            (
+                "replay",
+                str(since),
+                f"replay failing for over {minutes} ({store.get_meta('replay_error')})",
+            )
+        )
+    return found
+
+
 def listener_status(store: Store, now: datetime | None = None) -> dict:
     now = now or datetime.now(UTC)
     store.expire_alerts(now)
     meta = {key: store.get_meta(key) for key in STATUS_KEYS}
     heartbeat_age = _age(meta["last_heartbeat_at"], now)
-    market_open = fx_market_open(now)
-    stale = market_open and (heartbeat_age is None or heartbeat_age > STALE_AFTER_SECONDS)
+    active = conditions(store, now)
     return {
         "connection_state": meta["connection_state"] or "never started",
         "connection_changed_at": meta["connection_changed_at"],
@@ -64,8 +146,9 @@ def listener_status(store: Store, now: datetime | None = None) -> dict:
         "backpressure_since": store.get_meta("backpressure_since"),
         "backlog_by_recipient": store.backlog(),
         "oldest_queued_message": store.oldest_queued(),
-        "replay_gap": store.get_meta("replay_gap"),
+        "open_gap": store.open_gap(),
         "last_skipped_range": store.get_meta("last_skipped_range"),
+        "replay_error": meta["replay_error"],
         "dedupe_rows": store.sent_count(),
         "binding": store.binding,
         "active_alerts": len(store.list_alerts("active")),
@@ -75,9 +158,11 @@ def listener_status(store: Store, now: datetime | None = None) -> dict:
         "subscriptions": len(store.list_subscriptions()),
         "listener_started_at": meta["listener_started_at"],
         "listener_process_alive": _process_alive(meta["listener_pid"]),
-        "fx_market_open": market_open,
-        "needs_attention": stale,
+        "fx_market_open": fx_market_open(now),
+        "needs_attention": bool(active),
+        "attention": [{"condition": c, "detail": d} for c, _, d in active],
         "stale_after_seconds": STALE_AFTER_SECONDS,
+        "attention_after_minutes": attention_minutes(),
         "checked_at": now.isoformat().replace("+00:00", "Z"),
     }
 
@@ -94,36 +179,38 @@ STATUS_KEYS = (
     "last_pricing_heartbeat_at",
     "listener_started_at",
     "listener_pid",
+    "replay_error",
 )
+
+CONDITIONS = ("heartbeat", "gap", "lag", "backlog", "replay")
 
 
 def check_stale(store: Store, now: datetime | None = None) -> tuple[int, str]:
-    """Exit 0 ONLY when the listener needs attention, and only once per outage.
+    """Exit 0 ONLY when some condition needs attention for the first time in its outage.
 
-    An outage is identified by the last heartbeat it stopped at ("never" if none was
-    ever recorded). A fresh heartbeat ends the outage and re-arms the check.
+    Conditions: heartbeat silence (market hours only), an open transaction gap, a cursor
+    stuck behind OANDA, an undelivered outbox backlog, and failing replay. Each claims its
+    own outage key atomically, so concurrent checks report it once; a condition that
+    clears re-arms.
     """
     now = now or datetime.now(UTC)
-    status = listener_status(store, now)
-    outage = status["last_heartbeat_at"] or "never"
-    if not status["needs_attention"]:
-        store.clear_outage_unless(outage)
-        reason = "market closed" if not status["fx_market_open"] else "heartbeat fresh"
-        return 1, f"ok ({reason}); last heartbeat {status['last_heartbeat_at'] or 'never'}"
-    # Read-and-record in one SQLite transaction: two concurrent checks cannot both report.
-    if not store.claim_outage(outage):
-        return 1, f"still stale since {outage}; already reported for this outage"
-    age = status["heartbeat_age_seconds"]
-    silence = f"for {age:.0f}s" if age is not None else "recorded yet"
-    lines = [
-        f"oanda-listener needs attention: no OANDA heartbeat {silence} "
-        "while the FX market is open.",
-        f"Connection state: {status['connection_state']}"
-        + (f" ({status['connection_error']})" if status["connection_error"] else ""),
-        f"Last heartbeat: {status['last_heartbeat_at'] or 'never'}",
-        f"Listener process alive: {status['listener_process_alive']}",
-        f"Queued messages: {status['queued_messages']}",
-        "Check: launchctl print gui/$(id -u)/com.orca.oanda-listener ; "
-        "logs in ~/Library/Logs/oanda-listener/",
+    active = conditions(store, now)
+    names = {name for name, _, _ in active}
+    for name in CONDITIONS:
+        if name not in names:
+            store.clear_incident(name)
+    new = [(name, detail) for name, key, detail in active if store.claim_incident(name, key)]
+    if not new:
+        if active:
+            return 1, "still needs attention; already reported: " + ", ".join(sorted(names))
+        reason = "market closed" if not fx_market_open(now) else "all checks pass"
+        return 1, f"ok ({reason}); last heartbeat {store.get_meta('last_heartbeat_at') or 'never'}"
+    lines = ["oanda-listener needs attention:"]
+    lines += [f"- {name}: {detail}" for name, detail in new]
+    lines += [
+        f"Connection state: {store.get_meta('connection_state') or 'never started'}",
+        f"Queued messages: {store.queued_count()}",
+        "Check: oanda-listener status ; launchctl print gui/$(id -u)/com.orca.oanda-listener ;"
+        " logs in ~/Library/Logs/oanda-listener/",
     ]
     return 0, "\n".join(lines)

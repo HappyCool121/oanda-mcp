@@ -7,11 +7,10 @@ import pytest
 from oanda_mcp.config import Settings
 from oanda_mcp.realtime.alerts import PriceAlertWatcher, crossed
 from oanda_mcp.realtime.config import ListenerConfig
-from oanda_mcp.realtime.store import Store
 from oanda_mcp.realtime.streaming import ReadOnlyClient
 from oanda_mcp.server import create_server
 
-from .realtime_helpers import FakeResponse, FakeStreamHTTP
+from .realtime_helpers import FakeResponse, FakeStreamHTTP, store_at
 
 
 def price(instrument, bid, ask):
@@ -45,7 +44,7 @@ def test_trigger_side(direction, level, bid, ask, expected):
 
 @pytest.fixture
 async def watcher(tmp_path):
-    store = Store(tmp_path / "a.sqlite3")
+    store = store_at(tmp_path / "a.sqlite3")
     store.seed_default_subscription("anda", "01b34d60-1ebe-4729-ad44-daea7f136783")
     rest = ReadOnlyClient(Settings(api_token="fake-test-token", account_id="test-account"))
     http = FakeStreamHTTP([])
@@ -109,7 +108,7 @@ async def test_expired_alerts_are_closed(watcher):
 
 
 def test_alert_validation(tmp_path):
-    store = Store(tmp_path / "v.sqlite3")
+    store = store_at(tmp_path / "v.sqlite3")
     with pytest.raises(ValueError):
         store.add_alert("EUR_USD", "sideways", "1")
     with pytest.raises(ValueError):
