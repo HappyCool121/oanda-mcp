@@ -115,6 +115,31 @@ def conditions(store: Store, now: datetime) -> list[tuple[str, str, str]]:
             )
         )
 
+    active_alerts = store.list_alerts("active")
+    if active_alerts and fx_market_open(now):
+        pricing = store.get_meta("last_pricing_heartbeat_at")
+        # Silent since the last pricing heartbeat, or since the oldest active alert was
+        # set if the pricing stream never produced one.
+        since = parse_time(pricing) or min(
+            (when for a in active_alerts if (when := parse_time(a["created_at"]))),
+            default=None,
+        )
+        if since is not None and (now - since).total_seconds() * 1000 > limit_ms:
+            found.append(
+                (
+                    "pricing",
+                    pricing or "never",
+                    f"{len(active_alerts)} price alert(s) active but no pricing heartbeat for "
+                    f"over {minutes} ({store.get_meta('pricing_state') or 'not started'}"
+                    + (
+                        f", {store.get_meta('pricing_error')}"
+                        if store.get_meta("pricing_error")
+                        else ""
+                    )
+                    + ")",
+                )
+            )
+
     since = _int(store.get_meta("replay_error_since_ms"))
     if since is not None and now_ms - since > limit_ms:
         found.append(
@@ -182,7 +207,7 @@ STATUS_KEYS = (
     "replay_error",
 )
 
-CONDITIONS = ("heartbeat", "gap", "lag", "backlog", "replay")
+CONDITIONS = ("heartbeat", "gap", "lag", "backlog", "pricing", "replay")
 
 
 def check_stale(store: Store, now: datetime | None = None) -> tuple[int, str]:

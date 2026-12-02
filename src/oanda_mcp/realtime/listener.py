@@ -93,6 +93,7 @@ class TransactionListener:
         self.backoff = Backoff()
         self.replay_backoff = Backoff(1.0, 60.0)
         self.paused = store.get_meta("backpressure_since") is not None
+        self.processor_finished = True
         self.reset_to_cursor()
 
     def reset_to_cursor(self):
@@ -142,6 +143,7 @@ class TransactionListener:
                 raise StreamHTTPError(response.status_code)
             self.set_state("connected")
             queue: asyncio.Queue = asyncio.Queue(maxsize=self.config.staging_limit)
+            self.processor_finished = False
             reader = asyncio.create_task(self.read_stream(response, queue))
             processor = asyncio.create_task(self.process_loop(queue))
             try:
@@ -167,6 +169,10 @@ class TransactionListener:
                 for task in (reader, processor):
                     task.cancel()
                 await asyncio.gather(reader, processor, return_exceptions=True)
+                if not self.processor_finished:
+                    # Cancelled or failed mid-work: treat it like a crash and resume
+                    # from the durable checkpoint (replay re-reads anything uncommitted).
+                    self.reset_to_cursor()
 
     async def run(self, stop: asyncio.Event):
         initialized = False
@@ -233,6 +239,7 @@ class TransactionListener:
                 kind, value = None, None
             if kind == "end":
                 await self.step()
+                self.processor_finished = True  # everything read was handled
                 raise value
             if kind == "tx":
                 self.accept_stream_row(value)
@@ -331,26 +338,37 @@ class TransactionListener:
             log.warning("replay_failed error=%s", type(exc).__name__)
 
     async def replay_page(self, watermark: int) -> bool:
-        """Process highest+1 .. page end in order. False if a gap opened."""
+        """Process highest+1 .. page end in order. False if a gap opened.
+        On HTTP 416 the page is halved, down to a single ID, which is then read with a
+        per-ID lookup; a 416 never turns existing transactions into a gap."""
         start = self.highest_seen + 1
         end = min(watermark, start + self.config.replay_page - 1)
-        try:
-            page = await self.rest.get(
-                "/transactions/idrange", **{"from": str(start), "to": str(end)}
-            )
-        except BrokerError as exc:
-            if exc.status == 416:
-                await self.open_gap(start, end, "OANDA refused the range (HTTP 416)")
-                return False
-            raise
-        rows = {int(row["id"]): row for row in page.get("transactions") or []}
+        while True:
+            try:
+                page = await self.rest.get(
+                    "/transactions/idrange", **{"from": str(start), "to": str(end)}
+                )
+                rows = {int(row["id"]): row for row in page.get("transactions") or []}
+                break
+            except BrokerError as exc:
+                if exc.status != 416:
+                    raise
+                if end > start:
+                    end = start + (end - start) // 2
+                    continue
+                rows = {}  # a single refused ID: the per-ID lookup below decides
+                break
         for tx_id in range(start, end + 1):
             row = rows.get(tx_id) or self.buffer.pop(tx_id, None) or await self.lookup(tx_id)
             if row is None:
-                later = [i for i in [*rows, *self.buffer] if i > tx_id]
-                await self.open_gap(
-                    tx_id, (min(later) - 1) if later else end, "not served by OANDA"
-                )
+                if self.store.is_skipped(tx_id):
+                    # An operator already authorized skipping it (e.g. before a restart).
+                    self.highest_seen = tx_id
+                    self.advance()
+                    continue
+                # Only this ID is confirmed missing (per-ID lookup said so); later IDs
+                # are checked on their own and open their own gaps if needed.
+                await self.open_gap(tx_id, tx_id, "not served by idrange or per-ID lookup")
                 return False
             await self.process(row, delayed=True)
         return True
@@ -409,25 +427,29 @@ class TransactionListener:
 
     # ------------------------------------------------------------------ processing
     async def process(self, tx: dict, delayed: bool):
+        """Every await happens BEFORE any state changes, so a cancellation at any await
+        leaves this transaction unprocessed (it is replayed), never half-applied."""
         tx_id = int(tx["id"])
         if tx_id != self.highest_seen + 1:
             raise RuntimeError(f"out-of-order transaction {tx_id} after {self.highest_seen}")
-        self.orders.learn(tx)
-        self.highest_seen = tx_id
         late = delayed or is_late(tx.get("time"), self.config.delayed_after_seconds)
         event = classify(tx, self.orders, late)
         if event is not None and event.id in self.store.already_sent([event.id]):
             event = None
-        if event is None:
-            self.advance()
-            return
         if (
-            event.type == "ORDER_CANCEL"
+            event is not None
+            and event.type == "ORDER_CANCEL"
             and not event.trade_ids
             and len(self.grouper.candidates(event)) > 1
         ):
             # Several groups could own this cancel: find its trade before choosing.
             await self.resolve_order(event)
+        # From here on: no awaits.
+        self.orders.learn(tx)
+        self.highest_seen = tx_id
+        if event is None:
+            self.advance()
+            return
         self.grouper.add(event)  # still ambiguous -> it stays a separate message
 
     async def resolve_order(self, event):

@@ -155,9 +155,9 @@ def clean_text(value, limit, field):
 
 
 def canonical(path: Path | str) -> Path:
-    """One spelling per database file: symlinks and '..' resolved."""
-    path = Path(path).expanduser()
-    return path.parent.resolve() / path.name
+    """One spelling per database file: every symlink (the file's own included) and '..'
+    resolved, so aliases of one database share one lock."""
+    return Path(path).expanduser().resolve()
 
 
 class Store:
@@ -463,14 +463,17 @@ class Store:
         return dict(row) if row else None
 
     def open_gap_range(self, from_id, to_id, reason):
-        """Record an unresolved gap (idempotent per start ID). Returns True if new."""
+        """Record an unresolved gap. Returns True only the first time a gap starting at
+        `from_id` is ever opened: a gap that reopens (closed earlier, or still open) is
+        never announced again."""
         with self.transaction() as db:
-            existing = db.execute(
-                "SELECT to_id FROM gaps WHERE from_id = ? AND closed_ms IS NULL", (from_id,)
-            ).fetchone()
+            existing = db.execute("SELECT * FROM gaps WHERE from_id = ?", (from_id,)).fetchone()
             if existing:
-                if to_id > existing["to_id"]:
-                    db.execute("UPDATE gaps SET to_id = ? WHERE from_id = ?", (to_id, from_id))
+                db.execute(
+                    "UPDATE gaps SET to_id = ?, reason = ?, closed_ms = NULL, resolution = NULL "
+                    "WHERE from_id = ?",
+                    (max(to_id, existing["to_id"]), reason, from_id),
+                )
                 return False
             db.execute(
                 "INSERT OR REPLACE INTO gaps (from_id, to_id, reason, opened_ms) "
@@ -484,6 +487,15 @@ class Store:
             "UPDATE gaps SET closed_ms = ?, resolution = ? WHERE from_id = ? AND closed_ms IS NULL",
             (now_ms(), resolution, from_id),
         )
+
+    def is_skipped(self, tx_id) -> bool:
+        """True if an operator authorized skipping this ID (kept across restarts)."""
+        row = self.db.execute(
+            "SELECT 1 FROM gaps WHERE skip_authorized_ms IS NOT NULL AND from_id <= ? "
+            "AND to_id >= ?",
+            (tx_id, tx_id),
+        ).fetchone()
+        return row is not None
 
     def authorize_skip(self, from_id, to_id):
         """Operator decision (`oanda-listener skip-gap`). Only an open gap that starts

@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import signal
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -44,7 +45,7 @@ def command_run(args):
 
     try:
         asyncio.run(main())
-    except (ListenerLocked, StoreError, CapacityError) as exc:
+    except (ListenerLocked, StoreError, CapacityError, sqlite3.Error) as exc:
         print(f"oanda-listener refuses to start: {exc}", file=sys.stderr)
         return 2
     return 0
@@ -62,43 +63,52 @@ def command_status(args):
     import json
 
     from .health import listener_status
-    from .store import StoreError
 
     try:
         store = open_store()
-    except StoreError as exc:
-        print(json.dumps({"needs_attention": True, "error": str(exc)}, indent=2))
+        try:
+            print(json.dumps(listener_status(store), indent=2))
+        finally:
+            store.close()
+    except Exception as exc:  # noqa: BLE001 - any unreadable state is reported, not raised
+        print(json.dumps({"needs_attention": True, "error": describe(exc)}, indent=2))
         return 1
-    try:
-        print(json.dumps(listener_status(store), indent=2))
-    finally:
-        store.close()
     return 0
 
 
+def describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"[:300]
+
+
 def command_check_stale(args):
-    """For `orca automation ... --precheck`: exit 0 only when attention is needed."""
+    """For `orca automation ... --precheck`: exit 0 only when attention is needed.
+
+    It fails CLOSED: if the database is missing, unreadable, corrupt or locked, that is
+    reported (exit 0) once per distinct error, recorded in a marker file beside the
+    database, because a precheck that crashes with exit 1 would mean "all fine"."""
     from .config import db_path_from_env
     from .health import check_stale
-    from .store import StoreError
 
+    marker = Path(str(db_path_from_env()) + ".precheck-error")
     try:
         store = open_store()
-    except StoreError as exc:
-        # No database to keep the once-per-outage key in: use a marker file beside it.
-        marker = Path(str(db_path_from_env()) + ".missing-reported")
-        if marker.exists():
-            print(f"still needs attention; already reported: {exc}")
-            return 1
-        marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        marker.touch()
-        print(f"oanda-listener needs attention: {exc}")
+        try:
+            code, message = check_stale(store)
+        finally:
+            store.close()
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        error = describe(exc)
+        try:
+            if marker.exists() and marker.read_text() == error:
+                print(f"still needs attention; already reported: {error}")
+                return 1
+            marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            marker.write_text(error)
+        except OSError:
+            pass  # cannot record it: report every time rather than never
+        print(f"oanda-listener needs attention: cannot read its database ({error})")
         return 0
-    try:
-        Path(str(store.path) + ".missing-reported").unlink(missing_ok=True)
-        code, message = check_stale(store)
-    finally:
-        store.close()
+    marker.unlink(missing_ok=True)
     print(message)
     return code
 
@@ -106,17 +116,15 @@ def command_check_stale(args):
 def command_skip_gap(args):
     """Operator decision: record that an open gap may be skipped. The listener applies it
     on its next replay pass; nothing else ever skips a transaction."""
-    from .store import StoreError
-
     try:
         store = open_store()
-    except StoreError as exc:
-        print(f"skip-gap: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"skip-gap: {describe(exc)}", file=sys.stderr)
         return 2
     try:
         store.authorize_skip(args.from_id, args.to_id)
-    except ValueError as exc:
-        print(f"skip-gap refused: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"skip-gap refused: {describe(exc)}", file=sys.stderr)
         return 2
     finally:
         store.close()
