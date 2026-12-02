@@ -204,7 +204,7 @@ env -u OANDA_API_TOKEN -u OANDA_ACCOUNT_ID .venv/bin/pytest -q
 .venv/bin/ruff check src tests
 ```
 
-Offline tests use respx and deny unmocked HTTP. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers all twelve tools over stdio without credentials. The optional practice test is **read-only**, never places orders, and skips unless both practice credentials and `RUN_PRACTICE_TESTS=1` are set:
+Latest local validation: **105 passed, 1 skipped** (read-only practice integration, not run with credentials). Offline tests use respx and deny unmocked HTTP. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers all twelve tools over stdio without credentials. The optional practice test is **read-only**, never places orders, and skips unless both practice credentials and `RUN_PRACTICE_TESTS=1` are set:
 
 ```bash
 OANDA_ENV=practice RUN_PRACTICE_TESTS=1 .venv/bin/pytest -q tests/test_integration_practice.py
@@ -220,8 +220,8 @@ src/oanda_mcp/
   pricing.py sizing.py safety.py orders.py service.py
   server.py logging_utils.py __init__.py
 tests/
-  conftest.py test_pricing.py test_sizing.py test_orders.py
-  test_server_tools.py test_mutations.py test_integration_practice.py
+  conftest.py test_client.py test_pricing.py test_sizing.py test_orders.py
+  test_server_tools.py test_mutations.py test_safety_edges.py test_integration_practice.py
 ```
 
 API references: [OANDA v20](https://developer.oanda.com/rest-live-v20/introduction/), [Python MCP SDK](https://github.com/modelcontextprotocol/python-sdk).
