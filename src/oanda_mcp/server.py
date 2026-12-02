@@ -16,6 +16,7 @@ from .logging_utils import configure_logging
 from .models import CandleQuery, OrderIntent
 from .realtime.alerts import TRIGGER_RULE, best, crossed
 from .realtime.config import db_path_from_env
+from .realtime.health import listener_status as read_listener_status
 from .realtime.store import EVENT_KINDS, Store
 from .service import TradingService
 
@@ -183,6 +184,12 @@ def create_server(settings: Settings | None = None, store_path=None):
     async def cancel_price_alert(alert_id: int) -> dict:
         """Cancel one active price alert by id."""
         return {"cancelled": event_store().cancel_alert(alert_id), "alert_id": alert_id}
+
+    @app.tool(annotations=local_read)
+    async def listener_status() -> dict:
+        """oanda-listener health: connection state, last OANDA heartbeat and transaction ID,
+        queued (undelivered) messages, active alerts, and whether it needs attention."""
+        return read_listener_status(event_store())
 
     @app.tool(annotations=read)
     async def prepare_order(intent: OrderIntent) -> dict:

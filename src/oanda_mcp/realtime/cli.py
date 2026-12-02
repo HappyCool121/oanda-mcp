@@ -44,6 +44,43 @@ def command_run(args):
     return 0
 
 
+def open_store():
+    from .config import db_path_from_env
+    from .store import Store
+
+    return Store(db_path_from_env())
+
+
+def command_status(args):
+    import json
+
+    from .health import listener_status
+
+    store = open_store()
+    try:
+        print(json.dumps(listener_status(store), indent=2))
+    finally:
+        store.close()
+    return 0
+
+
+def command_check_stale(args):
+    """For `orca automation ... --precheck`: exit 0 only when attention is needed."""
+    from .health import check_stale
+
+    try:
+        store = open_store()
+    except Exception as exc:  # noqa: BLE001 - an unreadable database needs attention
+        print(f"oanda-listener needs attention: cannot open its database ({type(exc).__name__})")
+        return 0
+    try:
+        code, message = check_stale(store)
+    finally:
+        store.close()
+    print(message)
+    return code
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="oanda-listener",
@@ -51,6 +88,13 @@ def build_parser():
     )
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("run", help="run the listener (default)").set_defaults(func=command_run)
+    commands.add_parser("status", help="print listener status as JSON").set_defaults(
+        func=command_status
+    )
+    commands.add_parser(
+        "check-stale",
+        help="exit 0 only when the listener needs attention (once per outage)",
+    ).set_defaults(func=command_check_stale)
     return parser
 
 

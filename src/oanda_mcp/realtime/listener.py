@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import time
 
 import httpx
@@ -224,7 +225,14 @@ async def run_listener(settings, config: ListenerConfig, stop: asyncio.Event | N
     )
     delivery = OrcaDelivery(config)
     listener = TransactionListener(config, store, rest, http)
-    store.set_many({"listener_started_at": utcnow(), "connection_state": "starting"})
+    store.set_many(
+        {
+            "listener_started_at": utcnow(),
+            "listener_pid": os.getpid(),
+            "connection_state": "starting",
+            "connection_error": None,
+        }
+    )
 
     async def deliver():
         await deliver_due(store, delivery)

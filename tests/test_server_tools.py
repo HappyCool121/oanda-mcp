@@ -31,6 +31,7 @@ TOOLS = {
     "set_price_alert",
     "list_price_alerts",
     "cancel_price_alert",
+    "listener_status",
 }
 
 
