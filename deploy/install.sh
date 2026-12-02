@@ -64,10 +64,14 @@ case "$home_dir" in
     "$root"|"$root"/*) ;;
     *) refuse "the install destination must be $base or inside it (resolved: $home_dir)" ;;
 esac
-for target in "$home_dir" "$home_dir/releases" "$home_dir/bin" "$home_dir/cache" "$home_dir/python"; do
-    [ -L "$target" ] && refuse "$target is a symlink; refusing to write through it"
-done
 release="$home_dir/releases/$sha"
+# Every path this script writes through must not be a link planted inside the tree.
+for target in "$home_dir" "$home_dir/releases" "$release" "$home_dir/bin" \
+    "$home_dir/bin/launch-listener" "$home_dir/bin/launch-mcp" "$home_dir/bin/check-stale" \
+    "$home_dir/cache" "$home_dir/cache/uv" "$home_dir/cache/pip" "$home_dir/python" \
+    "$home_dir/INSTALLED_COMMIT" "$home_dir/INSTALLED_COMMIT.tmp"; do
+    if [ -L "$target" ]; then refuse "$target is a symlink; refusing to write through it"; fi
+done
 # Keep package-tool caches, config and downloaded Pythons inside the install tree.
 export UV_CACHE_DIR="$home_dir/cache/uv"
 export UV_PYTHON_INSTALL_DIR="$home_dir/python"
@@ -113,7 +117,10 @@ for launcher in launch-listener launch-mcp check-stale; do
 done
 
 ln -sfn "releases/$sha" "$home_dir/current"
-printf '%s\n' "$sha" > "$home_dir/INSTALLED_COMMIT"
+# Write through a fresh temp file and rename: a rename replaces a link, never follows it.
+rm -f "$home_dir/INSTALLED_COMMIT.tmp"
+printf '%s\n' "$sha" > "$home_dir/INSTALLED_COMMIT.tmp"
+mv -f "$home_dir/INSTALLED_COMMIT.tmp" "$home_dir/INSTALLED_COMMIT"
 
 echo "Installed oanda-mcp $sha"
 echo "  listener: $home_dir/bin/launch-listener"
