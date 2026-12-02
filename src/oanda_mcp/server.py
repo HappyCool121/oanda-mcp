@@ -14,11 +14,20 @@ from .client import OANDAClient
 from .config import Settings
 from .logging_utils import configure_logging
 from .models import CandleQuery, OrderIntent
+from .realtime.config import db_path_from_env
+from .realtime.store import EVENT_KINDS, Store
 from .service import TradingService
 
 
-def create_server(settings: Settings | None = None):
+def create_server(settings: Settings | None = None, store_path=None):
     service = TradingService(OANDAClient(settings or Settings.from_env()))
+    stores = {}
+
+    def event_store() -> Store:
+        # Opened lazily so trading tools never touch the listener database.
+        if "store" not in stores:
+            stores["store"] = Store(store_path or db_path_from_env())
+        return stores["store"]
 
     @asynccontextmanager
     async def lifespan(app):
@@ -26,6 +35,8 @@ def create_server(settings: Settings | None = None):
             yield {"service": service}
         finally:
             await service.client.close()
+            if "store" in stores:
+                stores["store"].close()
 
     app = FastMCP(
         "OANDA execution (practice-first)",
@@ -39,6 +50,10 @@ def create_server(settings: Settings | None = None):
         ),
     )
     read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
+    local_read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+    local_write = ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+    )
     write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
 
     def clean(value):
@@ -93,6 +108,37 @@ def create_server(settings: Settings | None = None):
         """Closed trades, newest first, with realized P&L; optional instrument; count 1-500."""
         name = (await service.instruments.resolve(instrument))[0].name if instrument else None
         return clean(await history.get_trade_history(service.client, name, count))
+
+    @app.tool(
+        annotations=local_write,
+        description=(
+            "Send real-time OANDA events to an Orca bot, optionally to one chat id from "
+            "`orca bot chats`. Filters are optional; omitted means everything. event_kinds: "
+            + ", ".join(sorted(EVENT_KINDS))
+            + ". Touches only the local listener database."
+        ),
+    )
+    async def subscribe_events(
+        bot: str,
+        chat_id: str | None = None,
+        event_kinds: list[str] | None = None,
+        instruments: list[str] | None = None,
+    ) -> dict:
+        names = None
+        if instruments:
+            names = [(await service.instruments.resolve(item))[0].name for item in instruments]
+        return {"subscription": event_store().add_subscription(bot, chat_id, event_kinds, names)}
+
+    @app.tool(annotations=local_read)
+    async def list_event_subscriptions(bot: str | None = None) -> dict:
+        """Event subscriptions (who receives which listener events), optionally for one bot."""
+        return {"subscriptions": event_store().list_subscriptions(bot)}
+
+    @app.tool(annotations=local_write)
+    async def unsubscribe_events(subscription_id: int) -> dict:
+        """Remove one event subscription by id (see list_event_subscriptions)."""
+        removed = event_store().remove_subscription(subscription_id)
+        return {"removed": removed, "subscription_id": subscription_id}
 
     @app.tool(annotations=read)
     async def prepare_order(intent: OrderIntent) -> dict:

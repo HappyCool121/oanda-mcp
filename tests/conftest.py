@@ -59,6 +59,13 @@ def isolated_environment(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def isolated_listener_db(isolated_environment, monkeypatch, tmp_path):
+    # Tests never touch ~/.local/share/oanda-mcp or a real Orca CLI.
+    monkeypatch.setenv("OANDA_LISTENER_DB", str(tmp_path / "listener.sqlite3"))
+    monkeypatch.setenv("ORCA_CLI_COMMAND", "/nonexistent/orca-for-tests")
+
+
+@pytest.fixture(autouse=True)
 def no_network(request):
     if request.node.get_closest_marker("integration"):
         yield
