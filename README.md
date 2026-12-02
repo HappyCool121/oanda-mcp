@@ -76,7 +76,7 @@ pi mcp list
 
 Use `/reload` and `/mcp` to reconnect/inspect. The client must **show the preview, ask the human, and only then invoke `place_order`**. Require client-level approval for *all* destructive tools, including amend/cancel/close. A token binds a payload; it cannot prove a human approved it. Do not give an autonomous strategy blanket tool approval.
 
-## Twelve tools
+## Trading tools
 
 | Tool | Arguments / behavior |
 | --- | --- |
@@ -94,6 +94,60 @@ Use `/reload` and `/mcp` to reconnect/inspect. The client must **show the previe
 | `close_position` | Instrument, `side` long/short/both, string `units` ALL, explicit number, or `50%`. Both sides requires ALL. Fractions floor to instrument units precision. Reports each requested side's outcome. |
 
 Numbers are returned as decimal strings to avoid binary floating-point surprises. Errors are MCP tool errors; never interpret an error or an unknown transport outcome as a fill.
+
+## History, events and alerts tools
+
+| Tool | Arguments / behavior |
+| --- | --- |
+| `get_transactions` | Exactly one of `since_id` **or** `start` (+ optional `end`); optional `types` (OANDA transaction types, e.g. `ORDER_FILL`); `limit` 1-1000 (default 100). Pages `sinceid` / `idrange`. Balance, account and user ID fields are removed. Read-only. |
+| `get_trade_history` | Closed trades, newest first: units, open/close price, realized P&L, financing, times, closing transaction IDs. Optional `instrument`, `count` 1-500. Read-only. |
+| `subscribe_events` | `bot`, optional `chat_id` (from `orca bot chats`), optional `event_kinds`, optional `instruments`. Adds a routing rule for the listener. |
+| `list_event_subscriptions` | All subscriptions, optionally for one `bot`. |
+| `unsubscribe_events` | `subscription_id`. |
+| `set_price_alert` | `instrument`, `direction` above/below, `price`, optional `note`, `expires_at`, `bot` (+ `chat_id`). Returns the current bid/ask and whether the condition is already met. |
+| `list_price_alerts` | `status` active (default), triggered, cancelled, expired or all. |
+| `cancel_price_alert` | `alert_id`; only active alerts can be cancelled. |
+| `listener_status` | Listener connection state, last OANDA heartbeat and transaction ID, queued messages, active alerts, and `needs_attention`. |
+
+The subscription, alert and status tools only touch the local listener database (`OANDA_LISTENER_DB`, default `~/.local/share/oanda-mcp/listener.sqlite3`). They never call an OANDA write endpoint.
+
+## Real-time events: `oanda-listener`
+
+`oanda-listener run` is a long-running, **read-only**, **practice-only** process. It refuses to start unless `OANDA_ENV=practice` and both credentials are set. Its REST client refuses any non-GET request.
+
+- **Stream:** it holds `https://stream-fxpractice.oanda.com/v3/accounts/{id}/transactions/stream` open. With no `HEARTBEAT` for 15 seconds it reconnects, with exponential backoff (1s, 2s, 4s … 60s), reset by the next heartbeat.
+- **No gaps or repeats:** the last processed transaction ID is saved in SQLite. On every (re)connect, and whenever a heartbeat or transaction shows a gap, it backfills with `/transactions/sinceid`, paging as needed. Transaction IDs already sent are skipped, also across restarts. Backfilled or late events (over 60s old) are marked **delayed**. On the very first run it starts from the current transaction ID and does not replay history.
+- **Forwarded:** `ORDER_FILL` (with the reason: take-profit, stop-loss, trailing stop, market, limit, stop entry, margin closeout …), `ORDER_CANCEL` (with OANDA's reason), and `MARGIN_CALL_ENTER` / `_EXTEND` / `_EXIT`. Everything else is dropped: heartbeats, `DAILY_FINANCING`, client configuration, order creation and so on.
+- **Grouping:** events in the same OANDA batch, or for the same trade, that arrive within 2 seconds become one message. A take-profit fill and its stop-loss cancelled with `LINKED_TRADE_CLOSED` arrive as one message.
+- **Message:** a readable subject, e.g. `EUR/USD take-profit filled: 1 unit closed at 1.09009, +0.0040 SGD`, prefixed `[delayed]` when backfilled. The body lists instrument, units, price, reason, realized P&L, trade and transaction IDs, event time and live/delayed. Balances, account IDs and credentials are never included.
+- **Delivery:** each message is written to an on-disk queue, then sent with the local Orca CLI:
+  `orca orchestration send --from oanda-listener --to bot:<name> [--chat <id>] --type handoff --subject … --body-file … --json`.
+  The CLI path is `ORCA_CLI_COMMAND`, falling back to `orca`. If the CLI fails (for example, Orca is not running), the message stays queued and is retried with backoff (5s doubling to 5 min), in order per recipient, and never dropped.
+- **Routing:** a list of subscriptions (bot, optional chat, optional event kinds, optional instruments). The default subscription, bot `anda` in chat `01b34d60-1ebe-4729-ad44-daea7f136783`, is seeded once, the first time the database is created. If you remove it, it is not re-added. Margin calls are account-wide, so they pass instrument filters.
+
+Event kinds for filters: `fill`, `take_profit`, `stop_loss`, `trailing_stop`, `market`, `limit`, `stop_entry`, `market_if_touched`, `margin_closeout`, `fill_other`, `cancel`, `margin_call`, `price_alert`.
+
+### Price alerts
+
+The listener streams `/v3/accounts/{id}/pricing/stream` only for instruments with an active alert, and changes that subscription within about 2 seconds of an alert being added, cancelled, triggered or expired. **Trigger rule:** `above` fires when the **bid** is at or above the price; `below` fires when the **ask** is at or below the price. That is the side you could actually trade at, so spread alone never fires an alert. Each alert fires once: an atomic `active → triggered` update records the bid, ask and time. Expired alerts become `expired` without a message. An alert with a `bot` goes only to that bot (and chat). Otherwise it goes to subscriptions that accept `price_alert`. Price moves while the listener is down are not replayed.
+
+### Health
+
+`oanda-listener status` prints the same JSON as the `listener_status` tool. `oanda-listener check-stale` is meant to be an Orca schedule's `--precheck`. It **exits 0 only when the listener needs attention**: no OANDA heartbeat for over 2 minutes while the FX market is open (Sunday 17:00 to Friday 17:00 New York time). It reports once per outage (keyed by the last heartbeat it saw) and re-arms after a fresh heartbeat. Otherwise it exits 1.
+
+### Listener environment
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OANDA_LISTENER_DB` | `~/.local/share/oanda-mcp/listener.sqlite3` | Shared state for the listener and the MCP tools. |
+| `ORCA_CLI_COMMAND` | `orca` | Absolute Orca CLI path. Under launchd use `/Applications/Orca.app/Contents/Resources/bin/orca`. |
+| `OANDA_LISTENER_SENDER` | `oanda-listener` | `--from` label. Required outside an Orca terminal. |
+| `OANDA_LISTENER_MESSAGE_TYPE` | `handoff` | `handoff` or `question`. `status` never wakes a bot. |
+| `OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT` | `anda` / anda's chat | Seed for the default subscription (first run only). |
+
+### Stable install
+
+`deploy/install.sh <full-sha>` installs one pinned commit into `~/.local/share/oanda-mcp/releases/<sha>` with its own venv. It switches `current`, and copies `launch-listener`, `launch-mcp` and `check-stale` into `~/.local/share/oanda-mcp/bin/`. `deploy/launchd/com.orca.oanda-listener.plist.template` is the LaunchAgent. See `REPORT-realtime.md` for the go-live steps.
 
 ### Intent language
 
@@ -226,10 +280,16 @@ env -u OANDA_API_TOKEN -u OANDA_ACCOUNT_ID .venv/bin/pytest -q
 .venv/bin/ruff check src tests
 ```
 
-Offline tests use respx and deny unmocked HTTP. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers all twelve tools over stdio without credentials. The opt-in practice integration is read-only. It requires practice credentials and `RUN_PRACTICE_TESTS=1`.
+Offline tests use respx and deny unmocked HTTP, never touch `~/.local/share` (each test gets its own `OANDA_LISTENER_DB`), and never run the real Orca CLI. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers every tool over stdio without credentials. The opt-in practice integration is read-only. It requires practice credentials and `RUN_PRACTICE_TESTS=1`.
 
 ```bash
 OANDA_ENV=practice RUN_PRACTICE_TESTS=1 .venv/bin/pytest -q tests/test_integration_practice.py
+```
+
+The listener's opt-in practice check reads the real transaction stream for about 30 seconds and makes one `sinceid` call. It reads credentials from the environment or `~/.config/oanda-mcp/practice.env`, and never prints the token:
+
+```bash
+RUN_PRACTICE_LISTENER_TEST=1 .venv/bin/pytest -q -s tests/test_integration_practice_listener.py
 ```
 
 No live-account testing is permitted. Passing mocks do not establish broker/account eligibility or production safety.
@@ -240,11 +300,17 @@ No live-account testing is permitted. Passing mocks do not establish broker/acco
 src/oanda_mcp/
   config.py models.py client.py instruments.py
   pricing.py sizing.py safety.py orders.py outcomes.py service.py
-  server.py logging_utils.py __init__.py
+  server.py logging_utils.py __init__.py history.py
+  realtime/ config.py store.py events.py streaming.py listener.py
+            delivery.py alerts.py health.py cli.py
+deploy/ install.sh bin/{launch-listener,launch-mcp,check-stale}
+        launchd/com.orca.oanda-listener.plist.template
 tests/
   conftest.py test_client.py test_pricing.py test_sizing.py test_orders.py
   test_server_tools.py test_mutations.py test_safety_edges.py test_review_regressions.py
-  test_integration_practice.py
+  test_integration_practice.py test_history.py test_deploy.py
+  test_realtime_{events,store_delivery,listener,alerts,health,tools}.py
+  test_integration_practice_listener.py realtime_helpers.py
 ```
 
 API references: [OANDA v20](https://developer.oanda.com/rest-live-v20/introduction/), [Python MCP SDK](https://github.com/modelcontextprotocol/python-sdk).

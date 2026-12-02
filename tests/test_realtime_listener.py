@@ -310,3 +310,81 @@ async def test_event_kind_filter_routes_only_matching(harness):
     rows = store.queued_messages()
     assert [(row["bot"], "stop-loss" in row["subject"]) for row in rows] == [("narwy", True)]
     assert store.already_sent([101, 102]) == {101, 102}
+
+
+async def test_failed_commit_keeps_group_pending_and_checkpoint_below(harness):
+    mock_sinceid(harness, [])
+    listener = harness["make"]([FakeResponse([fill(101, time="2999-01-01T00:00:00Z")])])
+    with pytest.raises(StreamClosed):
+        await listener.connect_once()
+    store = harness["store"]
+    original = store.commit_group
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    store.commit_group = broken
+    harness["clock"].advance(5)
+    with pytest.raises(RuntimeError):
+        await listener.flush_due()
+    assert listener.grouper.pending_ids() == {101}
+    await listener.process({"id": "102", "type": "DAILY_FINANCING"}, delayed=False)
+    assert store.checkpoint == 100
+    store.commit_group = original
+    await listener.flush_due()
+    assert store.queued_count() == 1 and store.checkpoint == 102
+
+
+async def test_run_listener_end_to_end_delivers_and_stops(tmp_path, monkeypatch):
+    import json as jsonlib
+
+    from oanda_mcp.realtime import listener as listener_module
+
+    sent = []
+
+    class FakeDelivery:
+        def __init__(self, config):
+            pass
+
+        async def send(self, bot, chat, subject, body):
+            sent.append((bot, chat, subject))
+            return True, None
+
+    monkeypatch.setattr(listener_module, "OrcaDelivery", FakeDelivery)
+    respx.get(BASE + ACCOUNT + "/summary").mock(
+        return_value=httpx.Response(
+            200, json={"account": {"currency": "SGD", "lastTransactionID": "100"}}
+        )
+    )
+    respx.get(BASE + ACCOUNT + "/transactions/sinceid").mock(
+        return_value=httpx.Response(200, json={"transactions": [], "lastTransactionID": "100"})
+    )
+    lines = [heartbeat(100), fill(101, time="2999-01-01T00:00:00Z"), heartbeat(101)]
+    respx.get(
+        "https://stream-fxpractice.oanda.com/v3/accounts/test-account/transactions/stream"
+    ).mock(
+        return_value=httpx.Response(
+            200, content="\n".join(jsonlib.dumps(line) for line in lines).encode() + b"\n"
+        )
+    )
+    config = ListenerConfig(db_path=tmp_path / "e2e.sqlite3", group_window=0.05)
+    stop = asyncio.Event()
+    task = asyncio.create_task(listener_module.run_listener(SETTINGS, config, stop))
+    for _ in range(100):
+        if sent:
+            break
+        await asyncio.sleep(0.05)
+    stop.set()
+    await asyncio.wait_for(task, 5)
+    assert sent == [
+        (
+            "anda",
+            "01b34d60-1ebe-4729-ad44-daea7f136783",
+            "EUR/USD take-profit filled: 1 unit closed at 1.09009, +0.0040 SGD",
+        )
+    ]
+    store = Store(config.db_path)
+    assert store.checkpoint == 101 and store.queued_count() == 0
+    assert store.get_meta("connection_state") == "stopped"
+    store.close()
+    assert all(call.request.method == "GET" for call in respx.calls)

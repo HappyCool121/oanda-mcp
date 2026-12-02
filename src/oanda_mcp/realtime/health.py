@@ -106,10 +106,10 @@ def check_stale(store: Store, now: datetime | None = None) -> tuple[int, str]:
         return 1, f"still stale since {outage}; already reported for this outage"
     store.set_meta("stale_alerted_for", outage)
     age = status["heartbeat_age_seconds"]
+    silence = f"for {age:.0f}s" if age is not None else "recorded yet"
     lines = [
-        "oanda-listener needs attention: no OANDA heartbeat for "
-        + (f"{age:.0f}s" if age is not None else "ever")
-        + " while the FX market is open.",
+        f"oanda-listener needs attention: no OANDA heartbeat {silence} "
+        "while the FX market is open.",
         f"Connection state: {status['connection_state']}"
         + (f" ({status['connection_error']})" if status["connection_error"] else ""),
         f"Last heartbeat: {status['last_heartbeat_at'] or 'never'}",

@@ -190,20 +190,26 @@ class TransactionListener:
         await self.flush(self.grouper.due())
 
     async def flush(self, groups: list[Group]):
-        for group in groups:
-            if not group.instruments:
-                # Only a lone cancel can lack an instrument; look its order up (GET only).
-                for event in group.events:
-                    if event.type == "ORDER_CANCEL" and not event.instrument:
-                        await self.describe_cancelled_order(event)
-            recipients = self.store.recipients(group.kinds, group.instruments)
-            self.store.commit_group(
-                group.ids,
-                recipients,
-                subject_for(group, self.currency),
-                body_for(group, self.currency),
-                None,
-            )
+        for index, group in enumerate(groups):
+            try:
+                if not group.instruments:
+                    # Only a lone cancel can lack an instrument; look its order up (GET only).
+                    for event in group.events:
+                        if event.type == "ORDER_CANCEL" and not event.instrument:
+                            await self.describe_cancelled_order(event)
+                recipients = self.store.recipients(group.kinds, group.instruments)
+                self.store.commit_group(
+                    group.ids,
+                    recipients,
+                    subject_for(group, self.currency),
+                    body_for(group, self.currency),
+                    None,
+                )
+            except BaseException:
+                # Not committed: keep it (and the rest) pending so the checkpoint stays
+                # below them and the next flush retries.
+                self.grouper.groups[:0] = groups[index:]
+                raise
         self.advance()
 
 
