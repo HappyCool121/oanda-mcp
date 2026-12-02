@@ -9,6 +9,7 @@ import httpx
 from ..client import BrokerError
 from ..history import transactions_since
 from ..safety import SafetyError, broker_id
+from .alerts import PriceAlertWatcher
 from .config import ListenerConfig
 from .delivery import OrcaDelivery, deliver_due
 from .events import Group, Grouper, OrderBook, OrderInfo, body_for, classify, is_late, subject_for
@@ -233,7 +234,7 @@ async def run_listener(settings, config: ListenerConfig, stop: asyncio.Event | N
         asyncio.create_task(ticker(0.5, listener.flush_due, stop)),
         asyncio.create_task(ticker(1.0, deliver, stop)),
     ]
-    tasks += extra_tasks(settings, config, store, rest, http, stop)
+    tasks.append(asyncio.create_task(PriceAlertWatcher(config, store, rest, http).run(stop)))
     stopper = asyncio.create_task(stop.wait())
     try:
         done, _ = await asyncio.wait([stopper, *tasks], return_when=asyncio.FIRST_COMPLETED)
@@ -254,8 +255,3 @@ async def run_listener(settings, config: ListenerConfig, stop: asyncio.Event | N
         await rest.close()
         await http.aclose()
         store.close()
-
-
-def extra_tasks(settings, config, store, rest, http, stop):
-    """Hook for features added later (price alerts)."""
-    return []

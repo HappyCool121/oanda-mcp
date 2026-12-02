@@ -28,6 +28,9 @@ TOOLS = {
     "subscribe_events",
     "list_event_subscriptions",
     "unsubscribe_events",
+    "set_price_alert",
+    "list_price_alerts",
+    "cancel_price_alert",
 }
 
 

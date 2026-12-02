@@ -5,6 +5,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from .config import DEFAULT_BOT, DEFAULT_CHAT, valid_bot, valid_chat
@@ -55,7 +56,121 @@ def utcnow() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-class Store:
+ALERT_STATUSES = {"active", "triggered", "cancelled", "expired"}
+
+EXTRA_SCHEMA: list[str] = [
+    """
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    instrument TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('above', 'below')),
+    price TEXT NOT NULL,
+    note TEXT,
+    expires_at TEXT,
+    bot TEXT,
+    chat_id TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    closed_at TEXT,
+    trigger_bid TEXT,
+    trigger_ask TEXT,
+    trigger_time TEXT
+);
+CREATE INDEX IF NOT EXISTS alerts_status ON alerts (status, instrument);
+"""
+]
+
+
+def _iso(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+class AlertsMixin:
+    def add_alert(
+        self, instrument, direction, price, note=None, expires_at=None, bot=None, chat_id=None
+    ):
+        if direction not in {"above", "below"}:
+            raise ValueError("direction must be 'above' or 'below'")
+        if Decimal(str(price)) <= 0:
+            raise ValueError("price must be positive")
+        if chat_id and not bot:
+            raise ValueError("chat_id needs a bot")
+        bot = valid_bot(bot) if bot else None
+        chat_id = valid_chat(chat_id)
+        expires = None
+        if expires_at is not None:
+            if isinstance(expires_at, str):
+                expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if expires_at <= datetime.now(UTC):
+                raise ValueError("expires_at must be in the future")
+            expires = _iso(expires_at)
+        cursor = self.db.execute(
+            "INSERT INTO alerts (instrument, direction, price, note, expires_at, bot, chat_id, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                instrument,
+                direction,
+                str(price),
+                (note or None) and str(note)[:500],
+                expires,
+                bot,
+                chat_id,
+                utcnow(),
+            ),
+        )
+        return self.get_alert(cursor.lastrowid)
+
+    def get_alert(self, alert_id):
+        row = self.db.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+        return dict(row) if row else None
+
+    def expire_alerts(self, now: datetime | None = None):
+        stamp = _iso(now or datetime.now(UTC))
+        return self.db.execute(
+            "UPDATE alerts SET status = 'expired', closed_at = ? "
+            "WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
+            (stamp, stamp),
+        ).rowcount
+
+    def list_alerts(self, status="active"):
+        if status in (None, "all"):
+            rows = self.db.execute("SELECT * FROM alerts ORDER BY id").fetchall()
+        else:
+            if status not in ALERT_STATUSES:
+                raise ValueError(f"status must be one of {sorted(ALERT_STATUSES)} or all")
+            rows = self.db.execute(
+                "SELECT * FROM alerts WHERE status = ? ORDER BY id", (status,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def cancel_alert(self, alert_id):
+        return (
+            self.db.execute(
+                "UPDATE alerts SET status = 'cancelled', closed_at = ? "
+                "WHERE id = ? AND status = 'active'",
+                (utcnow(), alert_id),
+            ).rowcount
+            > 0
+        )
+
+    def trigger_alert(self, alert_id, bid, ask, price_time, recipients, subject, body):
+        """Fire once: only the caller that flips 'active' to 'triggered' queues a message."""
+        with self.transaction() as db:
+            changed = db.execute(
+                "UPDATE alerts SET status = 'triggered', closed_at = ?, trigger_bid = ?, "
+                "trigger_ask = ?, trigger_time = ? WHERE id = ? AND status = 'active'",
+                (utcnow(), str(bid), str(ask), price_time, alert_id),
+            ).rowcount
+            if changed:
+                self.enqueue(db, recipients, subject, body)
+        return changed > 0
+
+
+class Store(AlertsMixin):
     def __init__(self, path: Path | str, *, default_recipient=(DEFAULT_BOT, DEFAULT_CHAT)):
         path = Path(path)
         if str(path) != ":memory:":
@@ -251,6 +366,3 @@ class Store:
             "SELECT created_at, attempts, last_error FROM outbox ORDER BY id LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
-
-
-EXTRA_SCHEMA: list[str] = []

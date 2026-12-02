@@ -14,6 +14,7 @@ from .client import OANDAClient
 from .config import Settings
 from .logging_utils import configure_logging
 from .models import CandleQuery, OrderIntent
+from .realtime.alerts import TRIGGER_RULE, best, crossed
 from .realtime.config import db_path_from_env
 from .realtime.store import EVENT_KINDS, Store
 from .service import TradingService
@@ -139,6 +140,49 @@ def create_server(settings: Settings | None = None, store_path=None):
         """Remove one event subscription by id (see list_event_subscriptions)."""
         removed = event_store().remove_subscription(subscription_id)
         return {"removed": removed, "subscription_id": subscription_id}
+
+    @app.tool(
+        annotations=local_write,
+        description="Set a one-shot price alert. "
+        + TRIGGER_RULE
+        + " Optional expires_at, note, and recipient bot (+ chat_id); without a bot it goes to "
+        "event subscribers that accept 'price_alert'. The oanda-listener process watches it.",
+    )
+    async def set_price_alert(
+        instrument: str,
+        direction: Literal["above", "below"],
+        price: Decimal,
+        note: str | None = None,
+        expires_at: datetime | None = None,
+        bot: str | None = None,
+        chat_id: str | None = None,
+    ) -> dict:
+        spec, alias_note = await service.instruments.resolve(instrument)
+        alert = event_store().add_alert(spec.name, direction, price, note, expires_at, bot, chat_id)
+        result = {"alert": alert, "trigger_rule": TRIGGER_RULE, "alias_note": alias_note}
+        try:
+            raw = await service.client.get("/pricing", instruments=spec.name)
+            quote = raw["prices"][0]
+            bid, ask = best(quote.get("bids")), best(quote.get("asks"))
+            result["current"] = {"bid": str(bid), "ask": str(ask)}
+            result["already_met"] = crossed(alert, bid, ask)
+        except Exception:  # noqa: BLE001 - the alert is stored either way
+            result["current"] = None
+        return clean(result)
+
+    @app.tool(annotations=local_read)
+    async def list_price_alerts(
+        status: Literal["active", "triggered", "cancelled", "expired", "all"] = "active",
+    ) -> dict:
+        """Price alerts by status (default active), with trigger bid/ask once fired."""
+        store = event_store()
+        store.expire_alerts()
+        return {"alerts": store.list_alerts(status), "trigger_rule": TRIGGER_RULE}
+
+    @app.tool(annotations=local_write)
+    async def cancel_price_alert(alert_id: int) -> dict:
+        """Cancel one active price alert by id."""
+        return {"cancelled": event_store().cancel_alert(alert_id), "alert_id": alert_id}
 
     @app.tool(annotations=read)
     async def prepare_order(intent: OrderIntent) -> dict:
