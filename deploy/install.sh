@@ -11,8 +11,9 @@
 #   $OANDA_MCP_HOME/bin/                   launchers (launch-listener, launch-mcp, check-stale)
 #   $OANDA_MCP_HOME/listener.sqlite3       listener state (created by the listener)
 #
-# It never reads or writes credentials, never touches ~/.config/oanda-mcp, and never
-# loads anything into launchd. Rollback: re-run with the previous sha (kept on disk).
+# OANDA_MCP_HOME must stay inside ~/.local/share/; uv/pip caches, config and any Python
+# uv downloads stay inside it too. It never reads or writes credentials, never touches
+# ~/.config/oanda-mcp, and never loads anything into launchd. Rollback: re-run with the previous sha (kept on disk).
 set -eu
 
 sha="${1:-}"
@@ -26,7 +27,20 @@ fi
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 home_dir="${OANDA_MCP_HOME:-$HOME/.local/share/oanda-mcp}"
+# Only install under ~/.local/share/: never a system path, a workspace, or ~/.config.
+case "$home_dir" in
+    *..*|*//*) echo "OANDA_MCP_HOME must be a plain path (no '..')." >&2; exit 64 ;;
+    "$HOME"/.local/share/?*) ;;
+    *) echo "OANDA_MCP_HOME must be inside $HOME/.local/share/ (got $home_dir)." >&2; exit 64 ;;
+esac
 release="$home_dir/releases/$sha"
+# Keep package-tool caches, config and downloaded Pythons inside the install tree.
+export UV_CACHE_DIR="$home_dir/cache/uv"
+export UV_PYTHON_INSTALL_DIR="$home_dir/python"
+export UV_NO_CONFIG=1
+export PIP_CACHE_DIR="$home_dir/cache/pip"
+export PIP_CONFIG_FILE=/dev/null
+export PIP_DISABLE_PIP_VERSION_CHECK=1
 
 git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null || {
     echo "Commit $sha is not in $repo" >&2
