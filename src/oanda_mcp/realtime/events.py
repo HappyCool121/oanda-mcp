@@ -188,18 +188,38 @@ def classify(tx: dict, orders: OrderBook | None = None, delayed=False) -> Event 
 class Group:
     opened_at: float
     events: list[Event] = field(default_factory=list)
+    window: float = 2.0
+
+    @property
+    def trade_ids(self) -> set[str]:
+        return set().union(*(event.trade_ids for event in self.events))
 
     def matches(self, event: Event) -> bool:
+        """Same OANDA batch (unless both sides name disjoint trades), or the same trade
+        within `window` seconds of BROKER event time (not local processing time)."""
+        known = self.trade_ids
+        disjoint = bool(event.trade_ids) and bool(known) and not (event.trade_ids & known)
         for other in self.events:
-            if event.batch_id and other.batch_id == event.batch_id:
+            if event.batch_id and other.batch_id == event.batch_id and not disjoint:
                 return True
-            if event.trade_ids & other.trade_ids:
+            if event.trade_ids & other.trade_ids and self._close_in_time(event, other):
                 return True
         return False
+
+    def _close_in_time(self, event: Event, other: Event) -> bool:
+        first, second = parse_time(event.time), parse_time(other.time)
+        if first is None or second is None:
+            return True
+        return abs((first - second).total_seconds()) <= self.window
 
     @property
     def ids(self):
         return [event.id for event in self.events]
+
+    @property
+    def event_id(self) -> str:
+        """Stable across restarts and resends: the group's first transaction ID."""
+        return f"oanda-tx-{min(self.ids)}"
 
     @property
     def kinds(self):
@@ -215,7 +235,12 @@ class Group:
 
 
 class Grouper:
-    """Fold events of one trade (or one OANDA batch) arriving within `window` seconds."""
+    """Fold events of one batch, or one trade within `window` seconds of broker time.
+
+    A group becomes ready `window` seconds of local time after it opened, also for
+    replayed events, so a linked cancel read from the stream right after replay still
+    joins its fill. Groups leave the grouper only via `remove`, after they are committed.
+    """
 
     def __init__(self, window=2.0, clock=time.monotonic):
         self.window = window
@@ -227,14 +252,21 @@ class Grouper:
             if group.matches(event):
                 group.events.append(event)
                 return group
-        group = Group(opened_at=self.clock(), events=[event])
+        group = Group(opened_at=self.clock(), events=[event], window=self.window)
         self.groups.append(group)
         return group
 
-    def due(self) -> list[Group]:
+    def ready(self) -> list[Group]:
         now = self.clock()
-        ready = [g for g in self.groups if now - g.opened_at >= self.window]
-        self.groups = [g for g in self.groups if g not in ready]
+        return [g for g in self.groups if now - g.opened_at >= self.window]
+
+    def remove(self, group: Group):
+        self.groups = [g for g in self.groups if g is not group]
+
+    def due(self) -> list[Group]:
+        ready = self.ready()
+        for group in ready:
+            self.remove(group)
         return ready
 
     def drain(self) -> list[Group]:
@@ -370,6 +402,7 @@ def body_for(group: Group, currency: str | None) -> str:
     lines += [
         f"Trade IDs: {', '.join(trades) or 'n/a'}",
         f"Transaction IDs: {', '.join(str(i) for i in sorted(group.ids))}",
+        f"Event ID: {group.event_id} (stable; a repeat with the same ID is a resend)",
         f"Event time: {lead.time}",
         "Delivery: "
         + ("DELAYED (caught up after a reconnect or downtime)" if group.delayed else "live"),

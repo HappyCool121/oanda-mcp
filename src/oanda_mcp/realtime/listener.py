@@ -1,25 +1,70 @@
-"""Transaction stream -> grouped messages -> durable Orca delivery queue."""
+"""Transaction stream -> grouped messages -> durable Orca delivery queue.
+
+Concurrency model (one owner):
+- A reader task only reads the stream: it enforces the heartbeat watchdog, records each
+  heartbeat (with OANDA's own heartbeat time) and queues rows. Replay never pauses it.
+- A single processor task owns ordering, the grouper and the checkpoint. It processes
+  transaction IDs strictly in sequence: stream rows past a gap are buffered until replay
+  fills the gap (or OANDA confirms the range is empty), and the checkpoint only moves in
+  the SQLite transaction that records everything at or below it.
+- When the outbox is full, the processor pauses: no new transaction is processed and the
+  checkpoint stops, so OANDA replays them once delivery catches up.
+"""
 
 import asyncio
+import fcntl
 import logging
 import os
 import time
+from pathlib import Path
 
 import httpx
 
 from ..client import BrokerError
-from ..history import transactions_since
+from ..history import ReplayUnavailable, transactions_by_idrange, transactions_since
 from ..safety import SafetyError, broker_id
 from .alerts import PriceAlertWatcher
 from .config import ListenerConfig
 from .delivery import OrcaDelivery, deliver_due
 from .events import Group, Grouper, OrderBook, OrderInfo, body_for, classify, is_late, subject_for
-from .store import Store, utcnow
-from .streaming import Backoff, ReadOnlyClient, StreamError, StreamHTTPError, stream_messages
+from .store import Store, binding_for, utcnow
+from .streaming import (
+    Backoff,
+    ReadOnlyClient,
+    StaleStream,
+    StreamError,
+    StreamHTTPError,
+    stream_messages,
+)
 
 log = logging.getLogger(__name__)
 
 RECONNECT_ERRORS = (StreamError, httpx.HTTPError, BrokerError, OSError, ValueError, KeyError)
+MAX_BUFFER = 5000  # stream rows held past a gap; beyond this they are re-read by replay
+GAP_CONFIRM_SECONDS = 60.0  # how long a gap must persist before asking idrange directly
+GAP_CONFIRM_ATTEMPTS = 3
+
+
+class ListenerLocked(RuntimeError):
+    """Another oanda-listener already owns this database."""
+
+
+def acquire_lock(db_path: Path):
+    """Hold an exclusive lock for the process lifetime: one listener per database."""
+    path = Path(str(db_path) + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = open(path, "a+")  # noqa: SIM115 - held open for the process lifetime
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise ListenerLocked(f"another oanda-listener is running on {db_path}") from None
+    os.chmod(path, 0o600)
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
 
 
 class TransactionListener:
@@ -44,6 +89,15 @@ class TransactionListener:
         self.highest_seen = store.checkpoint
         self.currency = store.get_meta("account_currency")
         self.backoff = Backoff()
+        self.buffer: dict[int, dict] = {}
+        self.broker_last = 0  # highest ID OANDA has told us exists (heartbeats, rows)
+        self.gap_since: float | None = None
+        self.gap_attempts = 0
+        self.next_replay_at = 0.0
+        self.replay_backoff = Backoff(1.0, 30.0)
+        # Resume a backpressure pause recorded by an earlier run (cleared once room returns).
+        self.paused = store.get_meta("backpressure_since") is not None
+        self.needs_replay = False
 
     # ------------------------------------------------------------------ connection
     @property
@@ -80,15 +134,31 @@ class TransactionListener:
             if response.status_code != 200:
                 raise StreamHTTPError(response.status_code)
             self.set_state("connected")
-            # Backfill after the stream is open so nothing falls between the two.
-            await self.backfill()
-            async for message in stream_messages(
-                response.aiter_lines(), self.config.heartbeat_timeout, self.clock
-            ):
-                if message.get("type") == "HEARTBEAT":
-                    await self.on_heartbeat(message)
-                else:
-                    await self.on_transaction(message)
+            queue: asyncio.Queue = asyncio.Queue()
+            reader = asyncio.create_task(self.read_stream(response, queue))
+            processor = asyncio.create_task(self.process_loop(queue))
+            try:
+                done, _ = await asyncio.wait(
+                    {reader, processor}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if processor not in done:
+                    # The stream ended or went stale (the reader queued an "end" marker).
+                    # Let the processor finish rows already read, but never wait longer
+                    # than one watchdog period: replay will re-read anything left.
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(processor), self.config.heartbeat_timeout
+                        )
+                    except TimeoutError:
+                        raise StaleStream(
+                            "processor did not finish after the stream ended"
+                        ) from None
+                await processor  # re-raises the processor's exception
+                raise StreamError("transaction processing stopped")
+            finally:
+                for task in (reader, processor):
+                    task.cancel()
+                await asyncio.gather(reader, processor, return_exceptions=True)
 
     async def run(self, stop: asyncio.Event):
         initialized = False
@@ -107,46 +177,211 @@ class TransactionListener:
                 log.warning("transaction_stream_reconnect reason=%s delay=%s", reason, delay)
                 await self.sleep(delay)
 
-    # ------------------------------------------------------------------ messages
-    async def on_heartbeat(self, message):
-        self.backoff.reset()
-        values = {"last_heartbeat_at": utcnow(), "connection_state": "connected"}
-        last_id = message.get("lastTransactionID")
-        if last_id:
-            values["oanda_last_transaction_id"] = last_id
-        self.store.set_many(values)
-        if last_id and self.highest_seen is not None and int(last_id) > self.highest_seen:
-            await self.backfill()
+    # ------------------------------------------------------------------ reader
+    async def read_stream(self, response, queue: asyncio.Queue):
+        try:
+            async for message in stream_messages(
+                response.aiter_lines(), self.config.heartbeat_timeout, self.clock
+            ):
+                if message.get("type") == "HEARTBEAT":
+                    self.record_heartbeat(message)
+                    if message.get("lastTransactionID"):
+                        queue.put_nowait(("hint", message["lastTransactionID"]))
+                else:
+                    queue.put_nowait(("tx", message))
+        except (StreamError, httpx.HTTPError, OSError) as exc:
+            queue.put_nowait(("end", exc))
 
-    async def on_transaction(self, tx: dict):
+    def record_heartbeat(self, message):
+        """Freshness uses OANDA's heartbeat time, never the time we got around to it."""
+        self.backoff.reset()
+        values = {
+            "last_heartbeat_at": message.get("time") or utcnow(),
+            "last_heartbeat_received_at": utcnow(),
+            "connection_state": "connected",
+        }
+        if message.get("lastTransactionID"):
+            values["oanda_last_transaction_id"] = message["lastTransactionID"]
+        self.store.set_many(values)
+
+    # ------------------------------------------------------------------ processor
+    async def process_loop(self, queue: asyncio.Queue):
+        self.needs_replay = True
+        while True:
+            try:
+                kind, value = await asyncio.wait_for(queue.get(), 0.25)
+            except TimeoutError:
+                kind, value = None, None
+            if kind == "end":
+                await self.step()
+                raise value
+            if kind == "tx":
+                self.accept_stream_row(value)
+            elif kind == "hint":
+                try:
+                    self.broker_last = max(self.broker_last, int(value))
+                except (TypeError, ValueError):
+                    pass
+            await self.step()
+
+    def accept_stream_row(self, tx: dict):
         try:
             tx_id = int(tx["id"])
         except (KeyError, TypeError, ValueError):
             return
-        if self.highest_seen is not None and tx_id <= self.highest_seen:
+        self.broker_last = max(self.broker_last, tx_id)
+        if tx_id <= self.highest_seen:
             return  # repeat
-        if self.highest_seen is not None and tx_id > self.highest_seen + 1:
-            await self.backfill()  # a gap: fetch what the stream skipped
-            if tx_id <= self.highest_seen:
-                return
-        await self.process(tx, delayed=False)
-        await self.flush_due()
-
-    async def backfill(self):
-        if self.highest_seen is None:
+        if len(self.buffer) >= MAX_BUFFER:
+            # Too far behind: forget buffered rows; replay re-reads them from OANDA.
+            self.buffer.clear()
+            self.needs_replay = True
             return
-        rows, _ = await transactions_since(self.rest, str(self.highest_seen))
-        for tx in sorted(rows, key=lambda row: int(row["id"])):
-            if int(tx["id"]) > self.highest_seen:
-                await self.process(tx, delayed=True)
-        delayed = [group for group in self.grouper.groups if group.delayed]
-        self.grouper.groups = [group for group in self.grouper.groups if not group.delayed]
-        await self.flush(delayed)
+        self.buffer[tx_id] = tx
 
-    async def process(self, tx: dict, delayed: bool):
+    def room(self) -> bool:
+        return self.store.outbox_room() > 0
+
+    def set_paused(self, paused: bool):
+        if paused == self.paused:
+            return
+        self.paused = paused
+        if paused:
+            # Rows held in memory are replayable from the checkpoint; do not keep them.
+            self.buffer.clear()
+            self.store.set_meta("backpressure_since", utcnow())
+            log.warning(
+                "outbox_full queued=%s; pausing transaction processing", self.store.queued_count()
+            )
+        else:
+            self.store.set_meta("backpressure_since", None)
+            self.needs_replay = True
+
+    async def step(self):
+        """One unit of in-order work: drain contiguous rows, replay gaps, flush groups."""
+        if not self.room():
+            self.set_paused(True)
+            await self.flush_ready()  # nothing commits while full; keeps state consistent
+            return
+        self.set_paused(False)
+        self.drain_buffer()
+        behind = (
+            self.needs_replay or bool(self.buffer) or (self.broker_last > (self.highest_seen or 0))
+        )
+        if behind and self.clock() >= self.next_replay_at:
+            await self.replay()
+        await self.flush_ready()
+
+    def drain_buffer(self):
+        while self.room() and (self.highest_seen + 1) in self.buffer:
+            self.process(self.buffer.pop(self.highest_seen + 1), delayed=False)
+        for stale in [key for key in self.buffer if key <= self.highest_seen]:
+            del self.buffer[stale]
+
+    async def replay(self):
+        """Catch up from the in-memory position with sinceid (idrange on HTTP 416)."""
+        start = self.highest_seen
+        try:
+            rows, last_id = await transactions_since(self.rest, str(start))
+        except ReplayUnavailable:
+            await self.unrecoverable_gap(start)
+            return
+        if last_id:
+            self.broker_last = max(self.broker_last, int(last_id))
+        for tx in sorted(rows, key=lambda row: int(row["id"])):
+            tx_id = int(tx["id"])
+            if tx_id <= self.highest_seen:
+                continue
+            if not self.room():
+                self.needs_replay = True
+                return
+            if tx_id == self.highest_seen + 1:
+                self.process(tx, delayed=True)
+                self.drain_buffer()
+            else:
+                self.buffer.setdefault(tx_id, tx)
+        self.needs_replay = False
+        self.drain_buffer()
+        target = max([self.broker_last, *self.buffer.keys()]) if self.buffer else self.broker_last
+        if target <= self.highest_seen:
+            self.gap_resolved()
+            return
+        await self.gap_persists(target)
+
+    def gap_resolved(self):
+        self.gap_since = None
+        self.gap_attempts = 0
+        self.next_replay_at = 0.0
+        self.replay_backoff.reset()
+        self.store.set_meta("replay_gap", None)
+
+    async def gap_persists(self, target: int):
+        """OANDA says IDs up to `target` exist but replay did not return the next one.
+        Never skip on that alone: retry with backoff, and only after the gap has lasted
+        GAP_CONFIRM_SECONDS and GAP_CONFIRM_ATTEMPTS replays, ask idrange for exactly the
+        missing IDs. Only an explicit empty answer for that range lets us move past it."""
+        now = self.clock()
+        if self.gap_since is None:
+            self.gap_since = now
+        self.gap_attempts += 1
+        first_missing = self.highest_seen + 1
+        upper = (min(self.buffer) - 1) if self.buffer else target
+        self.store.set_meta(
+            "replay_gap", f"{first_missing}-{upper} waiting since attempt {self.gap_attempts}"
+        )
+        if (
+            now - self.gap_since >= GAP_CONFIRM_SECONDS
+            and self.gap_attempts >= GAP_CONFIRM_ATTEMPTS
+        ):
+            try:
+                rows, _ = await transactions_by_idrange(self.rest, self.highest_seen, upper)
+            except ReplayUnavailable:
+                await self.unrecoverable_gap(self.highest_seen)
+                return
+            if rows:
+                for tx in sorted(rows, key=lambda row: int(row["id"])):
+                    if int(tx["id"]) == self.highest_seen + 1 and self.room():
+                        self.process(tx, delayed=True)
+                self.drain_buffer()
+            else:
+                log.warning("transaction_ids_confirmed_absent from=%s to=%s", first_missing, upper)
+                self.store.set_meta("last_skipped_range", f"{first_missing}-{upper} (absent)")
+                self.highest_seen = upper
+                self.advance()
+                self.drain_buffer()
+            if not self.buffer and self.broker_last <= self.highest_seen:
+                self.gap_resolved()
+                return
+        self.next_replay_at = now + self.replay_backoff.next()
+
+    async def unrecoverable_gap(self, start: int):
+        """OANDA refuses (416) to serve the range: tell subscribers, then resume at the
+        account's current last transaction ID. Recorded with the checkpoint move."""
+        last = int((await self.rest.get("/summary"))["account"]["lastTransactionID"])
+        self.buffer = {k: v for k, v in self.buffer.items() if k > last}
+        if self.grouper.groups:
+            await self.flush_ready(force=True)
+        subject = f"oanda-listener could not replay transactions {start + 1}-{last}"
+        body = "\n".join(
+            [
+                "OANDA refused to serve these transactions (HTTP 416), so events in this",
+                f"range were not forwarded: {start + 1} to {last}.",
+                f"Check them with the get_transactions tool (since_id {start}).",
+                f"Event ID: oanda-gap-{start + 1}-{last}",
+            ]
+        )
+        recipients = self.store.recipients({"listener"}, set())
+        self.store.commit_group([], recipients, subject, body, last, f"oanda-gap-{start + 1}")
+        self.store.set_meta("last_skipped_range", f"{start + 1}-{last} (HTTP 416)")
+        self.highest_seen = last
+        self.gap_resolved()
+
+    def process(self, tx: dict, delayed: bool):
         tx_id = int(tx["id"])
+        if tx_id != self.highest_seen + 1:
+            raise RuntimeError(f"out-of-order transaction {tx_id} after {self.highest_seen}")
         self.orders.learn(tx)
-        self.highest_seen = max(self.highest_seen or 0, tx_id)
+        self.highest_seen = tx_id
         late = delayed or is_late(tx.get("time"), self.config.delayed_after_seconds)
         event = classify(tx, self.orders, late)
         if event is not None and event.id in self.store.already_sent([event.id]):
@@ -177,8 +412,10 @@ class TransactionListener:
             event.trade_ids.add(str(info.trade_id))
 
     # ------------------------------------------------------------------ output
-    def safe_checkpoint(self):
+    def safe_checkpoint(self, excluding: Group | None = None):
         pending = self.grouper.pending_ids()
+        if excluding is not None:
+            pending -= set(excluding.ids)
         return min(pending) - 1 if pending else self.highest_seen
 
     def advance(self):
@@ -186,31 +423,28 @@ class TransactionListener:
         if checkpoint is not None:
             self.store.advance_checkpoint(checkpoint)
 
-    async def flush_due(self):
-        await self.flush(self.grouper.due())
-
-    async def flush(self, groups: list[Group]):
-        for index, group in enumerate(groups):
-            try:
-                if not group.instruments:
-                    # Only a lone cancel can lack an instrument; look its order up (GET only).
-                    for event in group.events:
-                        if event.type == "ORDER_CANCEL" and not event.instrument:
-                            await self.describe_cancelled_order(event)
-                recipients = self.store.recipients(group.kinds, group.instruments)
-                self.store.commit_group(
-                    group.ids,
-                    recipients,
-                    subject_for(group, self.currency),
-                    body_for(group, self.currency),
-                    None,
-                )
-            except BaseException:
-                # Not committed: keep it (and the rest) pending so the checkpoint stays
-                # below them and the next flush retries.
-                self.grouper.groups[:0] = groups[index:]
-                raise
-        self.advance()
+    async def flush_ready(self, force=False):
+        """Commit ready groups. A group stays in the grouper (holding the checkpoint
+        below it) until its outbox rows, sent IDs and checkpoint commit together."""
+        groups = list(self.grouper.groups) if force else self.grouper.ready()
+        for group in groups:
+            if not group.instruments:
+                # Only a lone cancel can lack an instrument; look its order up (GET only).
+                for event in group.events:
+                    if event.type == "ORDER_CANCEL" and not event.instrument:
+                        await self.describe_cancelled_order(event)
+            recipients = self.store.recipients(group.kinds, group.instruments)
+            if recipients and self.store.outbox_room() < len(recipients) and not force:
+                return  # backpressure: keep it pending; the checkpoint stays below it
+            self.store.commit_group(
+                group.ids,
+                recipients,
+                subject_for(group, self.currency),
+                body_for(group, self.currency),
+                self.safe_checkpoint(excluding=group),
+                group.event_id,
+            )
+            self.grouper.remove(group)
 
 
 async def ticker(interval, action, stop: asyncio.Event, sleep=asyncio.sleep):
@@ -222,9 +456,19 @@ async def ticker(interval, action, stop: asyncio.Event, sleep=asyncio.sleep):
         await sleep(interval)
 
 
+def prepare_store(settings, config: ListenerConfig) -> Store:
+    """The listener's startup: bind the database to this environment+account and seed
+    the configured default subscription (the only place that seeds)."""
+    store = Store(config.db_path, max_outbox=config.max_outbox)
+    store.bind(settings.environment, settings.account_id)
+    store.seed_default_subscription(config.default_bot, config.default_chat)
+    return store
+
+
 async def run_listener(settings, config: ListenerConfig, stop: asyncio.Event | None = None):
     stop = stop or asyncio.Event()
-    store = Store(config.db_path, default_recipient=(config.default_bot, config.default_chat))
+    lock = acquire_lock(config.db_path)
+    store = prepare_store(settings, config)
     rest = ReadOnlyClient(settings)
     http = httpx.AsyncClient(
         timeout=httpx.Timeout(10.0, read=None), follow_redirects=False, trust_env=False
@@ -235,6 +479,7 @@ async def run_listener(settings, config: ListenerConfig, stop: asyncio.Event | N
         {
             "listener_started_at": utcnow(),
             "listener_pid": os.getpid(),
+            "listener_binding": binding_for(settings.environment, settings.account_id),
             "connection_state": "starting",
             "connection_error": None,
         }
@@ -245,10 +490,9 @@ async def run_listener(settings, config: ListenerConfig, stop: asyncio.Event | N
 
     tasks = [
         asyncio.create_task(listener.run(stop)),
-        asyncio.create_task(ticker(0.5, listener.flush_due, stop)),
         asyncio.create_task(ticker(1.0, deliver, stop)),
+        asyncio.create_task(PriceAlertWatcher(config, store, rest, http).run(stop)),
     ]
-    tasks.append(asyncio.create_task(PriceAlertWatcher(config, store, rest, http).run(stop)))
     stopper = asyncio.create_task(stop.wait())
     try:
         done, _ = await asyncio.wait([stopper, *tasks], return_when=asyncio.FIRST_COMPLETED)
@@ -261,11 +505,10 @@ async def run_listener(settings, config: ListenerConfig, stop: asyncio.Event | N
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        try:
-            await listener.flush(listener.grouper.drain())
-        except Exception:  # noqa: BLE001 - unflushed events are re-read on next start
-            log.exception("final_flush_failed")
+        # Uncommitted groups are not flushed here: the checkpoint is below them, so the
+        # next start replays them (marked delayed) instead of risking a partial group.
         store.set_meta("connection_state", "stopped")
         await rest.close()
         await http.aclose()
         store.close()
+        lock.close()

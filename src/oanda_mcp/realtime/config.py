@@ -52,6 +52,7 @@ class ListenerConfig:
     group_window: float = 2.0
     delayed_after_seconds: float = 60.0
     delivery_timeout: float = 30.0
+    max_outbox: int = 5000
 
     @classmethod
     def from_env(cls):
@@ -66,4 +67,5 @@ class ListenerConfig:
             message_type=message_type,
             default_bot=valid_bot(os.environ.get("OANDA_EVENTS_DEFAULT_BOT") or DEFAULT_BOT),
             default_chat=valid_chat(os.environ.get("OANDA_EVENTS_DEFAULT_CHAT", DEFAULT_CHAT)),
+            max_outbox=max(10, int(os.environ.get("OANDA_LISTENER_MAX_OUTBOX") or 5000)),
         )

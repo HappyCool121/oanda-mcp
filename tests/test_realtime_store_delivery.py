@@ -6,6 +6,7 @@ import pytest
 
 from oanda_mcp.realtime.config import DEFAULT_CHAT, ListenerConfig
 from oanda_mcp.realtime.delivery import (
+    DeliveryResult,
     OrcaDelivery,
     build_command,
     cli_environment,
@@ -18,6 +19,7 @@ from oanda_mcp.realtime.store import Store
 @pytest.fixture
 def store(tmp_path):
     store = Store(tmp_path / "db" / "listener.sqlite3")
+    store.seed_default_subscription("anda", DEFAULT_CHAT)
     yield store
     store.close()
 
@@ -25,12 +27,15 @@ def store(tmp_path):
 def test_default_anda_subscription_seeded_once(tmp_path):
     path = tmp_path / "listener.sqlite3"
     store = Store(path)
+    assert store.list_subscriptions() == []  # opening alone never seeds
+    assert store.seed_default_subscription("anda", DEFAULT_CHAT) is True
     (sub,) = store.list_subscriptions()
     assert sub["bot"] == "anda" and sub["chat_id"] == DEFAULT_CHAT
     assert sub["event_kinds"] is None and sub["instruments"] is None
     store.remove_subscription(sub["id"])
     store.close()
     store = Store(path)
+    assert store.seed_default_subscription("anda", DEFAULT_CHAT) is False
     assert store.list_subscriptions() == []  # an unsubscribed default stays removed
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     store.close()
@@ -64,10 +69,12 @@ def test_subscription_validation(store, kwargs):
 
 
 def test_commit_group_is_atomic_and_marks_sent(store):
-    store.commit_group([5, 6], [("anda", "c1"), ("narwy", None)], "s", "b", 6)
+    store.commit_group([5, 6], [("anda", "c1"), ("narwy", None)], "s", "b", 4)
     assert store.already_sent([5, 6, 7]) == {5, 6}
-    assert store.checkpoint == 6
+    assert store.checkpoint == 4
     assert store.queued_count() == 2
+    store.advance_checkpoint(6)
+    assert store.sent_count() == 0  # IDs at or below the checkpoint are pruned
     store.advance_checkpoint(3)
     assert store.checkpoint == 6  # never moves backwards
 
@@ -111,8 +118,8 @@ async def test_send_writes_private_body_file_and_parses_json():
         seen["path"] = path
         return 0, json.dumps({"ok": True, "result": {"messageId": "m1"}}), ""
 
-    ok, error = await OrcaDelivery(ListenerConfig(), runner).send("anda", None, "s", "hello")
-    assert ok and error is None
+    result = await OrcaDelivery(ListenerConfig(), runner).send("anda", None, "s", "hello")
+    assert result.ok and result.error is None and result.message_id == "m1"
     assert seen["body"] == "hello" and seen["mode"] == 0o600
     assert not os.path.exists(seen["path"])
 
@@ -121,20 +128,20 @@ async def test_send_failure_modes():
     async def refused(command):
         return 1, json.dumps({"ok": False, "error": {"code": "runtime_unavailable"}}), "boom\n"
 
-    ok, error = await OrcaDelivery(ListenerConfig(), refused).send("anda", None, "s", "b")
-    assert not ok and "exit 1" in error
+    result = await OrcaDelivery(ListenerConfig(), refused).send("anda", None, "s", "b")
+    assert not result.ok and "runtime_unavailable" in result.error and not result.ambiguous
 
     async def missing(command):
         raise FileNotFoundError(command[0])
 
-    ok, error = await OrcaDelivery(ListenerConfig(), missing).send("anda", None, "s", "b")
-    assert not ok and "cannot run orca CLI" in error
+    result = await OrcaDelivery(ListenerConfig(), missing).send("anda", None, "s", "b")
+    assert not result.ok and "cannot run orca CLI" in result.error
 
 
 async def test_real_subprocess_missing_cli_is_a_failure_not_a_crash():
     config = ListenerConfig(orca_cli="/nonexistent/orca-for-tests")
-    ok, error = await OrcaDelivery(config).send("anda", None, "s", "b")
-    assert not ok
+    result = await OrcaDelivery(config).send("anda", None, "s", "b")
+    assert not result.ok
 
 
 def test_retry_delay_backoff():
@@ -152,11 +159,13 @@ async def test_queue_retries_with_backoff_and_never_drops(store):
     class Fake:
         async def send(self, bot, chat, subject, body):
             calls.append(subject)
-            return (True, None) if up[bot] else (False, "orca not running")
+            if up[bot]:
+                return DeliveryResult(True, message_id="m")
+            return DeliveryResult(False, "orca not running")
 
     result = await deliver_due(store, Fake(), now=1000)
     # anda's first failure holds back its second message to keep order; narwy proceeds.
-    assert calls == ["first", "other"] and result == {"sent": 1, "failed": 1}
+    assert calls == ["first", "other"] and result == {"sent": 1, "failed": 1, "ambiguous": 0}
     assert store.queued_count() == 2
     (first, _second) = store.queued_messages()
     assert first["attempts"] == 1 and first["next_attempt_at"] == 1005

@@ -46,6 +46,7 @@ def test_trigger_side(direction, level, bid, ask, expected):
 @pytest.fixture
 async def watcher(tmp_path):
     store = Store(tmp_path / "a.sqlite3")
+    store.seed_default_subscription("anda", "01b34d60-1ebe-4729-ad44-daea7f136783")
     rest = ReadOnlyClient(Settings(api_token="fake-test-token", account_id="test-account"))
     http = FakeStreamHTTP([])
     sleeps = []
@@ -74,10 +75,9 @@ async def test_alert_fires_once_and_is_marked_triggered(watcher):
     assert row["trigger_bid"] == "1.1001" and row["trigger_time"] == "2026-01-01T10:00:00.5Z"
     (message,) = store.queued_messages()
     assert message["bot"] == "narwy" and message["chat_id"] is None
-    assert message["subject"] == (
-        "EUR/USD price alert: bid 1.1001 is at or above 1.1000 (breakout)"
-    )
-    assert "Alert ID" in message["body"]
+    assert message["subject"] == ("EUR/USD price alert: bid 1.1001 is at or above 1.1000")
+    assert "Alert ID" in message["body"] and "Note: breakout" in message["body"]
+    assert message["event_id"] == f"oanda-alert-{alert['id']}"
 
 
 async def test_alert_without_bot_routes_to_subscribers(watcher):

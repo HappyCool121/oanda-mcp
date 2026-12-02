@@ -16,7 +16,7 @@ async def test_subscription_tools_round_trip(broker, tmp_path):
     path = tmp_path / "events.sqlite3"
     app = create_server(broker.service.client.settings, store_path=path)
     listed = await call(app, "list_event_subscriptions")
-    assert [sub["bot"] for sub in listed["subscriptions"]] == ["anda"]
+    assert listed["subscriptions"] == []  # only the listener's startup seeds a default
     created = await call(
         app,
         "subscribe_events",
@@ -32,7 +32,7 @@ async def test_subscription_tools_round_trip(broker, tmp_path):
     assert removed["removed"] is True
     # The listener sees the same database.
     store = Store(path)
-    assert [s["bot"] for s in store.list_subscriptions()] == ["anda"]
+    assert store.list_subscriptions() == []
     store.close()
     assert not broker.posted
 

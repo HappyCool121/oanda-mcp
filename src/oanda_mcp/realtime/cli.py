@@ -30,7 +30,8 @@ def command_run(args):
     config = ListenerConfig.from_env()
     configure_logging()
     logging.getLogger("oanda_mcp.realtime").setLevel(logging.INFO)
-    from .listener import run_listener
+    from .listener import ListenerLocked, run_listener
+    from .store import BindingMismatch
 
     async def main():
         stop = asyncio.Event()
@@ -40,7 +41,11 @@ def command_run(args):
         logging.getLogger(__name__).info("listener_starting db=%s", config.db_path)
         await run_listener(settings, config, stop)
 
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except (ListenerLocked, BindingMismatch) as exc:
+        print(f"oanda-listener refuses to start: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

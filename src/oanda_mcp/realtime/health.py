@@ -12,16 +12,19 @@ STALE_AFTER_SECONDS = 120
 
 
 def fx_market_open(now: datetime) -> bool:
-    """FX week: Sunday 17:00 to Friday 17:00, New York time (DST handled by zoneinfo)."""
+    """OANDA's standard FX session, New York time (DST via zoneinfo): opens Sunday 17:05,
+    closes Friday 16:59, with a daily break from 16:59 to 17:05 on the days between."""
     local = now.astimezone(NEW_YORK)
-    weekday, hour = local.weekday(), local.hour  # Monday=0 ... Sunday=6
+    weekday = local.weekday()  # Monday=0 ... Sunday=6
+    minute = local.hour * 60 + local.minute
+    close, reopen = 16 * 60 + 59, 17 * 60 + 5
     if weekday == 5:
         return False
     if weekday == 6:
-        return hour >= 17
+        return minute >= reopen
     if weekday == 4:
-        return hour < 17
-    return True
+        return minute < close
+    return not (close <= minute < reopen)
 
 
 def _age(stamp: str | None, now: datetime) -> float | None:
@@ -57,7 +60,14 @@ def listener_status(store: Store, now: datetime | None = None) -> dict:
         "last_transaction_id": meta["last_transaction_id"],
         "oanda_last_transaction_id": meta["oanda_last_transaction_id"],
         "queued_messages": store.queued_count(),
+        "outbox_capacity": store.max_outbox,
+        "backpressure_since": store.get_meta("backpressure_since"),
+        "backlog_by_recipient": store.backlog(),
         "oldest_queued_message": store.oldest_queued(),
+        "replay_gap": store.get_meta("replay_gap"),
+        "last_skipped_range": store.get_meta("last_skipped_range"),
+        "dedupe_rows": store.sent_count(),
+        "binding": store.binding,
         "active_alerts": len(store.list_alerts("active")),
         "pricing_state": meta["pricing_state"],
         "pricing_instruments": meta["pricing_instruments"] or "",
@@ -96,15 +106,13 @@ def check_stale(store: Store, now: datetime | None = None) -> tuple[int, str]:
     now = now or datetime.now(UTC)
     status = listener_status(store, now)
     outage = status["last_heartbeat_at"] or "never"
-    alerted_for = store.get_meta("stale_alerted_for")
     if not status["needs_attention"]:
-        if alerted_for is not None and outage != alerted_for:
-            store.set_meta("stale_alerted_for", None)
+        store.clear_outage_unless(outage)
         reason = "market closed" if not status["fx_market_open"] else "heartbeat fresh"
         return 1, f"ok ({reason}); last heartbeat {status['last_heartbeat_at'] or 'never'}"
-    if alerted_for == outage:
+    # Read-and-record in one SQLite transaction: two concurrent checks cannot both report.
+    if not store.claim_outage(outage):
         return 1, f"still stale since {outage}; already reported for this outage"
-    store.set_meta("stale_alerted_for", outage)
     age = status["heartbeat_age_seconds"]
     silence = f"for {age:.0f}s" if age is not None else "recorded yet"
     lines = [

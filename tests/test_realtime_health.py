@@ -20,14 +20,19 @@ def iso(when):
 @pytest.mark.parametrize(
     "when,expected",
     [
-        (datetime(2026, 1, 9, 21, 59, tzinfo=UTC), True),  # Fri 16:59 New York (EST)
-        (datetime(2026, 1, 9, 22, 0, tzinfo=UTC), False),  # Fri 17:00 New York
+        (datetime(2026, 1, 9, 21, 58, tzinfo=UTC), True),  # Fri 16:58 New York (EST)
+        (datetime(2026, 1, 9, 21, 59, tzinfo=UTC), False),  # Fri 16:59 New York: closed
         (datetime(2026, 1, 10, 12, 0, tzinfo=UTC), False),  # Saturday
-        (datetime(2026, 1, 11, 21, 59, tzinfo=UTC), False),  # Sun 16:59 New York
-        (datetime(2026, 1, 11, 22, 0, tzinfo=UTC), True),  # Sun 17:00 New York
-        (datetime(2026, 7, 10, 20, 59, tzinfo=UTC), True),  # Fri 16:59 EDT
-        (datetime(2026, 7, 10, 21, 0, tzinfo=UTC), False),  # Fri 17:00 EDT
-        (datetime(2026, 7, 12, 21, 0, tzinfo=UTC), True),  # Sun 17:00 EDT
+        (datetime(2026, 1, 11, 22, 4, tzinfo=UTC), False),  # Sun 17:04 New York
+        (datetime(2026, 1, 11, 22, 5, tzinfo=UTC), True),  # Sun 17:05 New York: open
+        (datetime(2026, 1, 7, 21, 59, tzinfo=UTC), False),  # Wed 16:59: daily break
+        (datetime(2026, 1, 7, 22, 4, tzinfo=UTC), False),  # Wed 17:04: daily break
+        (datetime(2026, 1, 7, 22, 5, tzinfo=UTC), True),  # Wed 17:05: reopened
+        (datetime(2026, 7, 10, 20, 58, tzinfo=UTC), True),  # Fri 16:58 EDT
+        (datetime(2026, 7, 10, 20, 59, tzinfo=UTC), False),  # Fri 16:59 EDT
+        (datetime(2026, 7, 12, 21, 5, tzinfo=UTC), True),  # Sun 17:05 EDT
+        (datetime(2026, 3, 8, 21, 5, tzinfo=UTC), True),  # DST-start Sunday 17:05 EDT
+        (datetime(2026, 11, 1, 22, 5, tzinfo=UTC), True),  # DST-end Sunday 17:05 EST
         (WEDNESDAY, True),
     ],
 )
@@ -94,7 +99,7 @@ def test_check_stale_ignores_weekend_and_alerts_at_open(store):
     saturday = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
     code, message = check_stale(store, saturday)
     assert code != 0 and "market closed" in message
-    sunday_open = datetime(2026, 1, 11, 22, 5, tzinfo=UTC)
+    sunday_open = datetime(2026, 1, 11, 22, 10, tzinfo=UTC)
     assert check_stale(store, sunday_open)[0] == 0
     assert check_stale(store, sunday_open + timedelta(minutes=15))[0] != 0
 
@@ -124,5 +129,5 @@ async def test_listener_status_tool(broker, tmp_path):
     app = create_server(broker.service.client.settings, store_path=tmp_path / "s.sqlite3")
     status = json.loads((await app.call_tool("listener_status", {}))[0].text)
     assert status["connection_state"] == "never started"
-    assert status["queued_messages"] == 0 and status["subscriptions"] == 1
+    assert status["queued_messages"] == 0 and status["subscriptions"] == 0  # never seeds
     assert not broker.posted

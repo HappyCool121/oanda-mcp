@@ -158,8 +158,14 @@ def create_server(settings: Settings | None = None, store_path=None):
         bot: str | None = None,
         chat_id: str | None = None,
     ) -> dict:
+        settings_now = service.client.settings
+        if settings_now.environment != "practice":
+            # The listener is practice-only; a live quote must never arm a practice alert.
+            raise ValueError("Price alerts are practice-only (OANDA_ENV=practice)")
+        store = event_store()
+        store.check_binding(settings_now.environment, settings_now.account_id)
         spec, alias_note = await service.instruments.resolve(instrument)
-        alert = event_store().add_alert(spec.name, direction, price, note, expires_at, bot, chat_id)
+        alert = store.add_alert(spec.name, direction, price, note, expires_at, bot, chat_id)
         result = {"alert": alert, "trigger_rule": TRIGGER_RULE, "alias_note": alias_note}
         try:
             raw = await service.client.get("/pricing", instruments=spec.name)
