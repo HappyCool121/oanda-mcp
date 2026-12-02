@@ -8,8 +8,9 @@ import httpx
 import pytest
 import respx
 
-from oanda_mcp.client import UnknownMutation
+from oanda_mcp.client import BrokerError, UnknownMutation
 from oanda_mcp.models import OrderIntent
+from oanda_mcp.outcomes import close_result, execution_result
 from oanda_mcp.safety import SafetyError
 
 from .conftest import ACCOUNT, BASE
@@ -189,6 +190,34 @@ async def test_replace_result_distinguishes_replacement_cancel(broker, original_
     assert result["replacement_order_id"] == "44" and result["status"] == "cancelled"
 
 
+async def test_replace_cancellation_rejection_is_definitive_and_keeps_entry_scope_usable(
+    broker, original_stop, intent_data
+):
+    order_id = original_stop["id"]
+    route = respx.put(BASE + ACCOUNT + f"/orders/{order_id}").respond(
+        404,
+        headers={"RequestID": "request-43"},
+        json={
+            "orderCancelRejectTransaction": {
+                "id": "43",
+                "type": "ORDER_CANCEL_REJECT",
+                "rejectReason": "ORDER_DOESNT_EXIST",
+            },
+            "relatedTransactionIDs": ["43"],
+            "errorMessage": "The order does not exist",
+        },
+    )
+    rejected = await broker.service.modify_order(order_id, stop_loss="1.09900")
+    assert rejected["status"] == "rejected" and rejected["transaction_id"] == "43"
+    assert rejected["request_id"] == "request-43"
+    assert rejected["amended_order_id"] == "42" and rejected["replacement_order_id"] is None
+    assert not rejected["reconciliation_required"]
+    assert "Inspect its current state" in rejected["guidance"]
+    prepared = await broker.service.orders.prepare(OrderIntent(**intent_data))
+    assert prepared["preview"]["instrument"] == original_stop["instrument"]
+    assert route.call_count == 1
+
+
 @pytest.mark.parametrize(("direction", "stop"), [("buy", "1.09995"), ("sell", "1.09995")])
 async def test_crossed_stop_at_prepare_uses_exit_quote(broker, intent_data, direction, stop):
     intent_data.update(direction=direction, stop_loss={"kind": "absolute", "price": stop})
@@ -350,12 +379,103 @@ async def test_documented_http_reject_transaction_is_sanitized(broker, intent_da
     assert "fake-test-token" not in str(result)
 
 
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({}, "filled"),
+        ({"id": None}, "unknown"),
+        ({"orderID": "82"}, "unknown"),
+        ({"orderID": None}, "unknown"),
+        ({"units": None}, "unknown"),
+        ({"units": "NaN"}, "unknown"),
+        ({"units": "0"}, "unknown"),
+        ({"units": "1000"}, "unknown"),
+        ({"units": "-1100"}, "unknown"),
+        ({"units": "-1000.00000000000000000000000001"}, "unknown"),
+        ({"units": "-700"}, "partially_filled"),
+    ],
+)
+def test_order_fill_requires_linked_transaction_and_signed_settled_amount(changes, expected):
+    order = {"type": "LIMIT", "units": "-1000", "timeInForce": "GTC"}
+    raw = {
+        "orderCreateTransaction": {"id": "80"},
+        "orderFillTransaction": {"id": "81", "orderID": "80", "units": "-1000", **changes},
+    }
+    result = execution_result(raw, order)
+    assert result["status"] == expected
+    assert result["reconciliation_required"] == (expected != "filled")
+    if expected == "filled":
+        assert result["transaction_id"] == "81" and result["filled_units"] == 1000
+        assert result["fill_price"] is None  # Legacy aggregate price is optional.
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({}, "filled"),
+        ({"id": None}, "unknown"),
+        ({"orderID": None}, "unknown"),
+        ({"units": None}, "unknown"),
+        ({"units": "bogus"}, "unknown"),
+        ({"units": "0"}, "unknown"),
+        ({"units": "100"}, "unknown"),
+        ({"units": "-110"}, "unknown"),
+        ({"units": "-75"}, "partially_filled"),
+    ],
+)
+def test_all_close_fill_requires_matching_preflight_size(changes, expected):
+    raw = {
+        "longOrderCreateTransaction": {"id": "29"},
+        "longOrderFillTransaction": {"id": "30", "orderID": "29", "units": "-100", **changes},
+    }
+    result = close_result(raw, {"longUnits": "ALL"}, {"long": Decimal(100)})
+    assert result["status"] == result["sides"]["long"]["status"] == expected
+    assert result["reconciliation_required"] == (expected != "filled")
+
+
+async def test_cancel_all_prechecks_existing_reservations_before_any_write(broker):
+    broker.pending = [
+        {"id": id_, "type": "LIMIT", "instrument": "EUR_USD"} for id_ in ("10", "11", "12")
+    ]
+    first = respx.put(BASE + ACCOUNT + "/orders/10/cancel").respond(
+        200, json={"orderCancelTransaction": {"id": "20"}}
+    )
+    reserved = respx.put(BASE + ACCOUNT + "/orders/11/cancel").respond(200, json={})
+    original = await broker.service.cancel_order("11")
+    assert original["results"][0]["status"] == "unknown"
+
+    with pytest.raises(SafetyError, match="Cancellation blocked for order 11"):
+        await broker.service.cancel_order(all_orders=True)
+    assert not first.called and reserved.call_count == 1
+
+
+@pytest.mark.parametrize("http_status", [200, 503])
+async def test_cancel_all_preserves_progress_on_new_unsettled_result(broker, http_status):
+    broker.pending = [
+        {"id": id_, "type": "LIMIT", "instrument": "EUR_USD"} for id_ in ("10", "11", "12")
+    ]
+    respx.put(BASE + ACCOUNT + "/orders/10/cancel").respond(
+        200, json={"orderCancelTransaction": {"id": "20"}}
+    )
+    respx.put(BASE + ACCOUNT + "/orders/11/cancel").respond(http_status, json={})
+    last = respx.put(BASE + ACCOUNT + "/orders/12/cancel").respond(200, json={})
+    if http_status == 503:
+        with pytest.raises(BrokerError, match=r"previously processed IDs: \['10'\]"):
+            await broker.service.cancel_order(all_orders=True)
+    else:
+        batch = await broker.service.cancel_order(all_orders=True)
+        assert [result["order_id"] for result in batch["cancelled"]] == ["10"]
+        assert [result["status"] for result in batch["results"]] == ["cancelled", "unknown"]
+        assert batch["unattempted_order_ids"] == ["12"]
+    assert not last.called
+
+
 @pytest.mark.parametrize("short_outcome", ["cancelled", "unknown"])
 async def test_mixed_closeout_reports_each_side_and_blocks_repeat(broker, short_outcome):
     respx.get(BASE + ACCOUNT + "/positions/EUR_USD").respond(
         200, json={"position": {"long": {"units": "100"}, "short": {"units": "-50"}}}
     )
-    raw = {"longOrderFillTransaction": {"id": "30", "units": "-100"}}
+    raw = {"longOrderFillTransaction": {"id": "30", "orderID": "29", "units": "-100"}}
     if short_outcome == "cancelled":
         raw["shortOrderCancelTransaction"] = {"id": "31"}
     route = respx.put(BASE + ACCOUNT + "/positions/EUR_USD/close").respond(200, json=raw)

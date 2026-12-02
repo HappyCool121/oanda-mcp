@@ -167,8 +167,11 @@ async def broker():
         result = {"orderCreateTransaction": {"id": "101"}, "relatedTransactionIDs": ["101"]}
         if order["type"] == "MARKET":
             result["orderFillTransaction"] = {
+                "id": "102",
                 "orderID": "101",
-                "price": state.ask,
+                "type": "ORDER_FILL",
+                "units": order["units"],
+                "price": state.ask if not order["units"].startswith("-") else state.bid,
                 "tradeOpened": {"tradeID": "102"},
             }
             result["relatedTransactionIDs"].append("102")

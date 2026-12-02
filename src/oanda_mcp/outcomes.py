@@ -9,21 +9,31 @@ def transaction(raw, key):
     value = raw.get(key)
     if isinstance(value, dict) and transaction_id(value.get("id")):
         return value
-    # Older fill responses/fixtures can identify the filled order without a transaction ID.
-    if (
-        isinstance(value, dict)
-        and key.endswith("FillTransaction")
-        and transaction_id(value.get("orderID"))
-    ):
-        return value
     return {}
 
 
 def quantity(value):
     try:
-        return abs(dec(value))
+        return dec(value).copy_abs()
     except (ArithmeticError, SafetyError):
         return None
+
+
+def fill_amount(fill, expected, order_id=None):
+    filled_order = transaction_id(fill.get("orderID"))
+    if (
+        not filled_order
+        or (order_id is not None and filled_order != order_id)
+        or fill.get("type", "ORDER_FILL") != "ORDER_FILL"
+    ):
+        return None
+    try:
+        units = dec(fill["units"])
+    except (KeyError, ArithmeticError, SafetyError):
+        return None
+    if units == 0 or (units < 0) != (expected < 0):
+        return None
+    return units.copy_abs()
 
 
 def result_details(raw, *, reconcile=False):
@@ -42,28 +52,36 @@ def execution_result(raw, order, replaced_id=None):
         raw, "replacingOrderCancelTransaction" if replaced_id else "orderCancelTransaction"
     )
     rejected = transaction(raw, "orderRejectTransaction")
+    cancel_rejected = transaction(raw, "orderCancelRejectTransaction") if replaced_id else {}
+    old_cancel = transaction(raw, "orderCancelTransaction") if replaced_id else {}
     reissued = transaction(raw, "orderReissueTransaction")
     reissue_rejected = transaction(raw, "orderReissueRejectTransaction")
-    requested_units, filled_units = quantity(order["units"]), quantity(fill.get("units"))
-    partial = bool(reissued or reissue_rejected or (fill and cancelled)) or (
-        filled_units is not None and filled_units < requested_units
+    signed_units = dec(order["units"])
+    requested_units = signed_units.copy_abs()
+    filled_units = fill_amount(fill, signed_units, created.get("id"))
+    partial = filled_units is not None and filled_units < requested_units
+    invalid_fill = raw.get("orderFillTransaction") is not None and (
+        filled_units is None or filled_units > requested_units
     )
-    if rejected and (fill or created or cancelled):
+    if invalid_fill or (
+        (rejected or cancel_rejected) and (fill or created or cancelled or old_cancel)
+    ):
         status = "unknown"
-    elif fill and partial:
+    elif partial:
         status = "partially_filled"
-    elif fill:
+    elif fill and not (cancelled or reissued or reissue_rejected):
         status = "filled"
+    elif fill:
+        status = "unknown"
     elif cancelled:
         status = "cancelled"
-    elif rejected:
+    elif rejected or cancel_rejected:
         status = "rejected"
     elif created and order["type"] != "MARKET" and not reissued and not reissue_rejected:
         status = "pending"
     else:
         status = "unknown"
     if replaced_id and status in {"filled", "pending", "partially_filled", "cancelled"}:
-        old_cancel = transaction(raw, "orderCancelTransaction")
         if not old_cancel or old_cancel.get("orderID", replaced_id) != replaced_id:
             status = "unknown"
     closed = fill.get("tradesClosed")
@@ -82,7 +100,7 @@ def execution_result(raw, order, replaced_id=None):
         elif cancelled or order["timeInForce"] == "IOC":
             remainder_status = "cancelled"
         units = quantity(reissued.get("units"))
-        if units is None and filled_units is not None and filled_units < requested_units:
+        if units is None:
             units = requested_units - filled_units
         remainder = {
             "status": remainder_status,
@@ -94,7 +112,9 @@ def execution_result(raw, order, replaced_id=None):
         "order_id": transaction_id(created.get("id"))
         or transaction_id(fill.get("orderID"))
         or transaction_id(cancelled.get("orderID")),
-        "transaction_id": transaction_id((fill or cancelled or rejected or created).get("id")),
+        "transaction_id": transaction_id(
+            (fill or cancelled or cancel_rejected or rejected or created).get("id")
+        ),
         "trade_ids": [
             id_
             for item in trades
@@ -103,6 +123,12 @@ def execution_result(raw, order, replaced_id=None):
         "fill_price": fill.get("price"),
         "filled_units": filled_units,
         "remainder": remainder,
+        "guidance": (
+            "The broker rejected cancellation of the original order. Inspect its current "
+            "state before requesting a new amendment."
+            if status == "rejected" and cancel_rejected
+            else None
+        ),
         **result_details(raw, reconcile=status in {"unknown", "partially_filled"}),
     }
 
@@ -133,19 +159,23 @@ def protective_result(raw, trade_id, requested):
 
 def close_result(raw, body, expected_units):
     sides = {}
-    for side in expected_units:
-        fill = transaction(raw, f"{side}OrderFillTransaction")
+    for side, expected in expected_units.items():
+        fill_key = f"{side}OrderFillTransaction"
+        fill = transaction(raw, fill_key)
+        created = transaction(raw, f"{side}OrderCreateTransaction")
         cancelled = transaction(raw, f"{side}OrderCancelTransaction")
         rejected = transaction(raw, f"{side}OrderRejectTransaction")
-        filled_units = quantity(fill.get("units"))
-        if fill and rejected:
+        signed_expected = -expected if side == "long" else expected
+        filled_units = fill_amount(fill, signed_expected, created.get("id"))
+        if raw.get(fill_key) is not None and (
+            filled_units is None or filled_units > expected or rejected
+        ):
             status = "unknown"
         elif fill:
-            status = (
-                "partially_filled"
-                if cancelled or (filled_units is not None and filled_units < expected_units[side])
-                else "filled"
-            )
+            if filled_units < expected:
+                status = "partially_filled"
+            else:
+                status = "unknown" if cancelled else "filled"
         elif cancelled:
             status = "cancelled"
         elif rejected:

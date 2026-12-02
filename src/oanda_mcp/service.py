@@ -224,6 +224,13 @@ class TradingService:
             ids = [broker_id(o["id"]) for o in (await self.get_orders(instrument))["orders"]]
         results = []
         async with self.orders.lock:
+            # Hold the same lock as write_guard so no other call can add a reservation
+            # between checking all selected orders and sending the first cancel.
+            for id_ in ids:
+                try:
+                    self.orders.require_resolved(("cancel", id_))
+                except SafetyError as error:
+                    raise SafetyError(f"Cancellation blocked for order {id_}. {error}") from None
             for id_ in ids:
                 scope = ("cancel", id_)
                 try:
@@ -246,7 +253,7 @@ class TradingService:
                     results.append(result)
                     if status != "cancelled":
                         break
-                except BrokerError as error:
+                except (BrokerError, SafetyError) as error:
                     raise BrokerError(
                         f"Cancel failed/unknown for {id_}; previously processed IDs: "
                         f"{[r['order_id'] for r in results]}; {error}"

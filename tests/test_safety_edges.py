@@ -111,7 +111,9 @@ def test_fill_reduced_and_closed_trade_ids():
     result = execution_result(
         {
             "orderFillTransaction": {
+                "id": "4",
                 "orderID": "1",
+                "units": "1000",
                 "tradeReduced": {"tradeID": "2"},
                 "tradesClosed": [{"tradeID": "3"}],
                 "price": "1.1",
