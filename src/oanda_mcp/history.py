@@ -4,10 +4,17 @@ import re
 from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlparse
 
-from .client import OANDAClient
+from .client import BrokerError, OANDAClient
 from .safety import SafetyError, broker_id
 
 MAX_LIMIT = 1000
+IDRANGE_CHUNK = 1000  # OANDA serves at most 1000 transactions per idrange call
+
+
+class ReplayUnavailable(RuntimeError):
+    """OANDA refused (HTTP 416) to serve the requested transaction range."""
+
+
 # Transaction fields that describe an account's money or identity. They are never returned.
 PRIVATE_FIELDS = {"accountBalance", "accountID", "userID", "accountNumber"}
 TYPE_PATTERN = re.compile(r"[A-Z_]{1,64}")
@@ -43,14 +50,24 @@ def public_transaction(raw: dict) -> dict:
 
 
 async def transactions_since(client: OANDAClient, since_id: str, types=None, limit=None):
-    """Every transaction after since_id, oldest first, paging sinceid until caught up."""
+    """Every transaction after since_id, oldest first, paging sinceid until caught up.
+    If sinceid answers HTTP 416 (range not satisfiable), fall back to explicit idrange
+    pages up to the account's last transaction ID; if that is refused too, raise
+    ReplayUnavailable instead of looping on the same cursor."""
     params = {"id": broker_id(str(since_id))}
     type_filter = _types(types)
     if type_filter:
         params["type"] = type_filter
     collected, last_id, cursor = [], None, params["id"]
     while True:
-        page = await client.get("/transactions/sinceid", **{**params, "id": cursor})
+        try:
+            page = await client.get("/transactions/sinceid", **{**params, "id": cursor})
+        except BrokerError as exc:
+            if exc.status != 416:
+                raise
+            rows, last_id = await transactions_by_idrange(client, cursor, None, type_filter)
+            collected.extend(rows)
+            break
         rows = page.get("transactions") or []
         last_id = page.get("lastTransactionID", last_id)
         if not rows:
@@ -62,7 +79,31 @@ async def transactions_since(client: OANDAClient, since_id: str, types=None, lim
         if newest <= int(cursor) or (last_id and newest >= int(last_id)):
             break
         cursor = str(newest)
+    if limit is not None:
+        collected = collected[:limit]
     return collected, last_id
+
+
+async def transactions_by_idrange(client: OANDAClient, after_id, to_id=None, type_filter=None):
+    """Transactions after_id+1 .. to_id (default: the account's last ID), via idrange."""
+    if to_id is None:
+        to_id = (await client.get("/summary"))["account"]["lastTransactionID"]
+    start, end = int(broker_id(str(after_id))) + 1, int(broker_id(str(to_id)))
+    collected = []
+    while start <= end:
+        stop = min(end, start + IDRANGE_CHUNK - 1)
+        params = {"from": str(start), "to": str(stop)}
+        if type_filter:
+            params["type"] = type_filter
+        try:
+            page = await client.get("/transactions/idrange", **params)
+        except BrokerError as exc:
+            if exc.status == 416:
+                raise ReplayUnavailable(f"OANDA cannot serve transactions {start}-{stop}") from None
+            raise
+        collected.extend(page.get("transactions") or [])
+        start = stop + 1
+    return collected, str(end)
 
 
 async def transactions_in_range(client: OANDAClient, start, end=None, types=None, limit=100):
@@ -107,11 +148,17 @@ async def get_transactions(
         rows, last_id = await transactions_since(client, str(since_id), types, limit)
     else:
         rows, last_id = await transactions_in_range(client, start, end, types, limit)
+    next_since = max((int(row["id"]) for row in rows), default=None)
+    if next_since is None:
+        next_since = int(since_id) if since_id is not None else None
     return {
         "transactions": [public_transaction(row) for row in rows],
         "count": len(rows),
         "truncated": len(rows) >= limit,
-        "last_transaction_id": last_id,
+        # Continue with since_id=next_since_id; never with the broker's high-water mark,
+        # which would skip rows this limited page left out.
+        "next_since_id": str(next_since) if next_since is not None else None,
+        "broker_last_transaction_id": last_id,
     }
 
 

@@ -13,7 +13,9 @@ log = logging.getLogger(__name__)
 
 
 class BrokerError(RuntimeError):
-    pass
+    def __init__(self, message="", status=None):
+        super().__init__(message)
+        self.status = status
 
 
 RECONCILE = (
@@ -138,7 +140,8 @@ class OANDAClient:
                 )
                 raise BrokerError(
                     f"OANDA HTTP {response.status_code}; inspect broker/account status"
-                    + (f" ({details})" if details else "")
+                    + (f" ({details})" if details else ""),
+                    status=response.status_code,
                 )
             if isinstance(result, dict):
                 return result

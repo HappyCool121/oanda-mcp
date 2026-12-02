@@ -37,7 +37,8 @@ async def test_since_id_pages_until_caught_up(client):
     result = await history.get_transactions(client, since_id="1", limit=100)
     assert [row["id"] for row in result["transactions"]] == [str(i) for i in range(2, 8)]
     assert calls == [1, 4]
-    assert result["last_transaction_id"] == "7"
+    assert result["broker_last_transaction_id"] == "7"
+    assert result["next_since_id"] == "7"
     assert result["truncated"] is False
 
 
