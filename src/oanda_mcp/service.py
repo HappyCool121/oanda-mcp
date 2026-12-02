@@ -59,17 +59,28 @@ class TradingService:
         if instrument is not None:
             name = (await self.instruments.resolve(instrument))[0].name
         rows = (await self.client.get("/pendingOrders"))["orders"]
-        return {
-            "orders": [
+        normalized, trades = [], {}
+        for item in rows:
+            instrument_name, units = item.get("instrument"), item.get("units")
+            # OANDA dependent exits have a tradeID, not instrument/units fields.
+            if instrument_name is None and item.get("tradeID"):
+                trade_id = broker_id(item["tradeID"])
+                if trade_id not in trades:
+                    trades[trade_id] = (await self.client.get(f"/trades/{trade_id}"))["trade"]
+                trade = trades[trade_id]
+                instrument_name = trade["instrument"]
+                if units is None and trade.get("currentUnits"):
+                    units = str(-dec(trade["currentUnits"]))
+            if name is not None and instrument_name != name:
+                continue
+            normalized.append(
                 {
                     "id": item["id"],
-                    "instrument": item.get("instrument"),
+                    "instrument": instrument_name,
                     "type": item["type"],
                     "state": item.get("state", "PENDING"),
-                    "units": item.get("units"),
-                    "direction": ("buy" if dec(item["units"]) > 0 else "sell")
-                    if item.get("units")
-                    else None,
+                    "units": units,
+                    "direction": ("buy" if dec(units) > 0 else "sell") if units else None,
                     "price": item.get("price"),
                     "time_in_force": item.get("timeInForce"),
                     "expires_at": item.get("gtdTime"),
@@ -78,10 +89,8 @@ class TradingService:
                     "stop_loss": item.get("stopLossOnFill"),
                     "trade_id": item.get("tradeID"),
                 }
-                for item in rows
-                if name is None or item.get("instrument") == name
-            ]
-        }
+            )
+        return {"orders": normalized}
 
     async def get_positions(self, instrument=None):
         name = None
