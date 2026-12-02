@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic_core import to_jsonable_python
 
+from . import history
 from .client import OANDAClient
 from .config import Settings
 from .logging_utils import configure_logging
@@ -72,6 +73,26 @@ def create_server(settings: Settings | None = None):
     async def get_positions(instrument: str | None = None) -> dict:
         """Open long/short positions with average prices, unrealized P&L and trade IDs."""
         return clean(await service.get_positions(instrument))
+
+    @app.tool(annotations=read)
+    async def get_transactions(
+        since_id: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        types: list[str] | None = None,
+        limit: int = 100,
+    ) -> dict:
+        """Account transactions after since_id OR in [start, end]; filter by OANDA types
+        (e.g. ORDER_FILL, ORDER_CANCEL); limit 1-1000. Balance/account fields are removed."""
+        return clean(
+            await history.get_transactions(service.client, since_id, start, end, types, limit)
+        )
+
+    @app.tool(annotations=read)
+    async def get_trade_history(instrument: str | None = None, count: int = 50) -> dict:
+        """Closed trades, newest first, with realized P&L; optional instrument; count 1-500."""
+        name = (await service.instruments.resolve(instrument))[0].name if instrument else None
+        return clean(await history.get_trade_history(service.client, name, count))
 
     @app.tool(annotations=read)
     async def prepare_order(intent: OrderIntent) -> dict:
