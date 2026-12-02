@@ -11,9 +11,12 @@
 #   $OANDA_MCP_HOME/bin/                   launchers (launch-listener, launch-mcp, check-stale)
 #   $OANDA_MCP_HOME/listener.sqlite3       listener state (created by the listener)
 #
-# OANDA_MCP_HOME must stay inside ~/.local/share/; uv/pip caches, config and any Python
+# OANDA_MCP_HOME must resolve (symlinks followed) to ~/.local/share/oanda-mcp or a
+# directory inside it; links in the write targets are refused. uv/pip caches, config and any Python
 # uv downloads stay inside it too. It never reads or writes credentials, never touches
-# ~/.config/oanda-mcp, and never loads anything into launchd. Rollback: re-run with the previous sha (kept on disk).
+# ~/.config/oanda-mcp, and never loads anything into launchd.
+# Rollback: re-run with the previous sha (kept on disk).
+# OANDA_MCP_INSTALL_DRY_RUN=1 validates everything and prints the destination only.
 set -eu
 
 sha="${1:-}"
@@ -26,13 +29,44 @@ if [ "${#sha}" -ne 40 ]; then
 fi
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-home_dir="${OANDA_MCP_HOME:-$HOME/.local/share/oanda-mcp}"
-# Only install under ~/.local/share/: never a system path, a workspace, or ~/.config.
+base="$HOME/.local/share/oanda-mcp"
+home_dir="${OANDA_MCP_HOME:-$base}"
+
+refuse() { echo "install.sh: $*" >&2; exit 64; }
+
+# Physical path of $1: the deepest existing ancestor resolved with `cd -P` (symlinks
+# followed), plus the not-yet-existing remainder. Dangling links and files refuse.
+physical() {
+    p=$1
+    rest=""
+    while [ ! -d "$p" ]; do
+        if [ -L "$p" ] || [ -e "$p" ]; then
+            refuse "$p exists but is not a directory"
+        fi
+        rest="/$(basename "$p")$rest"
+        p=$(dirname "$p")
+    done
+    printf '%s%s\n' "$(cd -P "$p" && pwd)" "$rest"
+}
+
 case "$home_dir" in
-    *..*|*//*) echo "OANDA_MCP_HOME must be a plain path (no '..')." >&2; exit 64 ;;
-    "$HOME"/.local/share/?*) ;;
-    *) echo "OANDA_MCP_HOME must be inside $HOME/.local/share/ (got $home_dir)." >&2; exit 64 ;;
+    /*) ;;
+    *) refuse "OANDA_MCP_HOME must be an absolute path" ;;
 esac
+case "$home_dir" in
+    *..*) refuse "OANDA_MCP_HOME must not contain '..'" ;;
+esac
+# The install tree itself must be a real directory, never a link to somewhere else.
+[ -L "$base" ] && refuse "$base is a symlink; it must be a real directory"
+root="$(physical "$HOME/.local/share")/oanda-mcp"
+home_dir="$(physical "$home_dir")"
+case "$home_dir" in
+    "$root"|"$root"/*) ;;
+    *) refuse "the install destination must be $base or inside it (resolved: $home_dir)" ;;
+esac
+for target in "$home_dir" "$home_dir/releases" "$home_dir/bin" "$home_dir/cache" "$home_dir/python"; do
+    [ -L "$target" ] && refuse "$target is a symlink; refusing to write through it"
+done
 release="$home_dir/releases/$sha"
 # Keep package-tool caches, config and downloaded Pythons inside the install tree.
 export UV_CACHE_DIR="$home_dir/cache/uv"
@@ -46,6 +80,11 @@ git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null || {
     echo "Commit $sha is not in $repo" >&2
     exit 65
 }
+
+if [ "${OANDA_MCP_INSTALL_DRY_RUN:-0}" = "1" ]; then
+    echo "Dry run: would install $sha into $home_dir"
+    exit 0
+fi
 
 umask 077
 mkdir -p "$home_dir/releases" "$home_dir/bin"
