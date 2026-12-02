@@ -62,10 +62,11 @@ async def test_close_position_partial_and_all(broker, side, available, percent, 
     position[side] = {"units": available}
     respx.get(BASE + ACCOUNT + "/positions/EUR_USD").respond(200, json={"position": position})
     route = respx.put(BASE + ACCOUNT + "/positions/EUR_USD/close").respond(
-        200, json={"longOrderFillTransaction": {"id": "10"}}
+        200, json={f"{side}OrderFillTransaction": {"id": "10"}}
     )
     result = await broker.service.close_position("EU", side, percent)
     assert result["resolved_close"] == {f"{side}Units": expected}
+    assert result["status"] == "filled"
     assert json.loads(route.calls[0].request.content) == {f"{side}Units": expected}
 
 

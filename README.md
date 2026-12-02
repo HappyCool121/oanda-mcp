@@ -12,7 +12,9 @@ A lightweight local Python 3.11+ [MCP](https://modelcontextprotocol.io) stdio se
 cd /absolute/path/to/oanda-mcp
 uv venv --python 3.11
 uv pip install -e '.[dev]'
-cp .env.example .env
+umask 077
+cp -n .env.example .env
+chmod 600 .env
 # Edit .env locally with PRACTICE credentials. Keep the kill switch at 1 initially.
 set -a; source .env; set +a   # source only a trusted file; the server does not load .env itself
 .venv/bin/python -m oanda_mcp.server
@@ -23,7 +25,7 @@ The executable `.venv/bin/oanda-mcp` is equivalent. Stdout is reserved for MCP J
 
 ## Connect a client
 
-Use an **absolute path to this checkout's virtualenv**, not the client's unrelated Python. Export credentials to the process launching the client or configure them in the client's private environment; never pass tokens as tool arguments. GUI apps may not inherit shell exports. Do not commit credential-bearing client configuration.
+Use an absolute path to this checkout's virtualenv. Export credentials to the process launching the client or configure them in the client's private environment. GUI apps may omit shell exports. Keep the local `.env` private and ignored by Git. Keep credential values out of tracked config, tool arguments and chat.
 
 ### Claude Desktop (`claude_desktop_config.json`)
 
@@ -82,14 +84,14 @@ Use `/reload` and `/mcp` to reconnect/inspect. The client must **show the previe
 | `get_candles` | `query`: instrument, granularity, `count` **or** timezone-aware `from` + `to`, `price` M/B/A. Completed only by default. `include_incomplete=true` explicitly returns flagged forming bars; helpers still use completed bars only. |
 | `get_instruments` | Optional instrument; display name, pip location/precision, margin, units precision/min/max. Catalog cached for 5 minutes. |
 | `get_account` | Balance, NAV, realized/unrealized P&L, margin, trade/position/order counts, currency. |
-| `get_orders` | Pending orders, optional instrument, normalized side/prices/exits/IDs. |
+| `get_orders` | Pending orders, optional instrument, normalized side/prices/bounds/exits/IDs. |
 | `get_positions` | Open positions, optional instrument, long/short units, average prices, P&L, trade IDs. |
 | `prepare_order` | `intent` described below; read-only preview JSON and Markdown table, exact `order_request`, token, expiry. **Never POSTs.** |
 | `place_order` | Required `confirmation_token`; revalidates and submits the unchanged prepared payload once. Returns broker status and real IDs. |
-| `modify_order` | `order_id`, optional `entry_price`, `take_profit`, `stop_loss`, timezone-aware `expires_at`; at least one. Pending entry LIMIT/STOP only; safety revalidation, no protection removal. |
+| `modify_order` | `order_id`, optional `entry_price`, `take_profit`, `stop_loss`, timezone-aware `expires_at`; at least one. Pending entry LIMIT/STOP with safety revalidation. Returns the original and replacement IDs and the broker outcome. |
 | `cancel_order` | Exactly one `order_id` **or** `all_orders=true`. An optional instrument filters the explicit all case. |
 | `modify_position` | Instrument, absolute `stop_loss` and/or `take_profit`, optional long/short `side`. Validates all selected trades then PUTs `/trades/{id}/orders`; profitable trailing protective price updates are allowed. |
-| `close_position` | Instrument, `side` long/short/both, string `units` ALL, explicit number, or `50%`. Both sides requires ALL. Fractions floor to instrument units precision. |
+| `close_position` | Instrument, `side` long/short/both, string `units` ALL, explicit number, or `50%`. Both sides requires ALL. Fractions floor to instrument units precision. Reports each requested side's outcome. |
 
 Numbers are returned as decimal strings to avoid binary floating-point surprises. Errors are MCP tool errors; never interpret an error or an unknown transport outcome as a fill.
 
@@ -110,7 +112,25 @@ Size:
 - `{"kind":"risk","risk_amount":"100","currency":"USD"}`; amount omitted uses `DEFAULT_RISK_PER_TRADE`. Currency, if supplied, must equal account currency.
 - `{"kind":"percent_nav","percent":"1"}` risks 1% of current NAV to the stop, **not** 1% notional exposure.
 
-Units = `risk_budget / (abs(entry-stop) * quote_to_account_loss_factor)`, floored to instrument trade-units precision. Conversion uses pricing `homeConversions.accountLoss`; notional uses `positionValue`. Missing conversions reject, never assume USD. Min/max units, configured caps, planned loss, notional plus current filled position value, and conservative account/instrument margin rate are checked. Limit buy ≤ ask / sell ≥ bid; stop buy ≥ ask / sell ≤ bid. Limits cannot guarantee future broker acceptance.
+Risk sizing divides the budget by modeled stop loss per unit and rounds down to instrument trade-units precision. The per-unit model uses `abs(adverse_entry - stop) * homeConversions.accountLoss`. The adverse entry is the fixed bound for markets and bounded STOP replacements, or the designated entry price for other pending orders. The preview reports both reference-entry risk and modeled adverse-entry risk. Notional uses the higher of the reference entry and bound, converted with `positionValue`. Margin uses the instrument rate as a floor and accepts a valid account override above it. A market stop must also be beyond the exit-side quote. Limit buys require entry ≤ ask and limit sells require entry ≥ bid. STOP buys require entry ≥ ask and STOP sells require entry ≤ bid.
+
+### Practice tool calls
+
+With `OANDA_ENV=practice` and `OANDA_TRADING_DISABLED=1`, call `get_price` with `{"instrument":"EUR_USD"}`. Call `prepare_order` with the following arguments to preview a one-unit market order without writing to the broker.
+
+~~~json
+{
+  "intent": {
+    "instrument": "EUR_USD",
+    "direction": "buy",
+    "order_type": "market",
+    "stop_loss": {"kind": "distance", "value": "0.00200"},
+    "size": {"kind": "units", "units": "1"}
+  }
+}
+~~~
+
+For an intentional practice order, enable practice writes with `OANDA_TRADING_DISABLED=0`, start the server, and prepare again. Show the exact `order_request`, position effect, risk and expiry to the user. After explicit approval, separately call `place_order` with `{"confirmation_token":"<token returned by prepare_order>"}`.
 
 ### Worked example 1
 
@@ -181,7 +201,7 @@ Credentials come **only** from environment variables; tokens are sent only as `A
 | `STALE_DATA_SECONDS` | 30 | Older quotes reject preparation/placement; reads mark stale. |
 | `PRICE_DRIFT_TOLERANCE` | 3 | **Instrument pips**, `10^pipLocation`, not raw price units. Market payload includes a fixed `priceBound`. |
 | `CONFIRMATION_TTL_SECONDS` | 120 | Single-use preview TTL. |
-| `DUPLICATE_WINDOW_SECONDS` | 120 | Recent in-process logical-order reservation window, including ambiguous submissions. |
+| `DUPLICATE_WINDOW_SECONDS` | 120 | Recent in-process logical-order reservation window. Unresolved outcomes have a separate process-lifetime reservation. |
 | `INSTRUMENT_ALIASES` | SPX/EU/GU map | JSON map; supplying it replaces defaults, never fuzzy matches. |
 
 Configuration is loaded once on startup; restart to change it. The kill-switch environment is also checked at each mutation in-process. Changing a parent shell's environment does not modify an already-running child: **stop/restart the server to apply shell env changes**.
@@ -189,10 +209,11 @@ Configuration is loaded once on startup; restart to change it. The kill-switch e
 ## Safety and limitations
 
 - `prepare_order` never hits an order-writing endpoint. Its payload is deep-copied; tokens are random, short-lived and bound to exact payloads. Valid placement attempts consume tokens even if revalidation fails. Expired, unknown and reused tokens fail.
-- Placement re-fetches price/account/pending orders, checks drift/risk/margin/direction/expiry, and reserves duplicates before submission. GETs alone retry transient failures (up to 3 attempts); mutations never retry. On timeout/unknown outcome, **reconcile orders/trades in OANDA before a new prepare**. Reservations expire; expiry does not prove a previous order failed.
-- Existing matching pending entry orders are always rejected (even beyond the recent window). Token/duplicate state is in-memory and local to one process: **run only one server per account**. Restarts lose recent history and invalidate all tokens. There is no durable cross-process or cross-client idempotency in v1.
+- Placement re-fetches price, account, pending orders and current exposure. The preview estimates with `positionFill=DEFAULT` using the account's hedging mode and existing position. On non-hedging accounts it can reduce opposite exposure before opening new trades. On hedging accounts it opens or extends exposure. Attached exits apply only to newly opened trades. Changed exposure or mode requires a new preview and approval. Exposure can still change after the final read, especially before a pending order fills.
+- Only GETs retry transient failures, up to three attempts. For an unknown outcome, partial fill or mixed close, reconcile the broker's transaction history, pending orders and open positions using the returned IDs before starting a fresh mutation. A process-lifetime guard blocks repeats within the affected scope. Entry and replacement share an instrument scope, close uses instrument, cancel uses order ID, and protective edit uses trade ID. After manual reconciliation, restart the server to clear the guard and prepare again.
+- Existing matching pending entry orders reject duplicates beyond the recent window. Run one server process per account. Tokens, recent duplicates and unresolved reservations reside in process memory. They survive reconnect only if the same server process stays running. A restarted stdio process loses all three. Broker orders and positions persist on the broker. v1 has no durable cross-process idempotency.
 - Exposure/margin checks include filled account exposure but **do not reserve potential exposure across multiple different pending orders or unconfirmed previews**. Broker checks remain authoritative; do not treat this as an account-wide portfolio risk system.
-- Market `priceBound` limits adverse fills but can cause broker cancellation. Stop/limit orders and stop-loss triggers can gap; planned stop risk excludes fees, spread changes and guaranteed execution. Only standard entry LIMIT/STOP amendments are supported; guaranteed/trailing stops, non-default triggers and non-GTC protective-exit amendments are refused rather than silently altered. Amend tools cannot remove protection; **cancel-all includes protective exit orders and can leave positions unprotected**, so the client must explicitly warn and obtain approval.
+- Market `priceBound` limits adverse entry fills and can cause broker cancellation. An unbounded pending STOP can gap beyond the modeled entry. Stop-loss execution, future conversion, short-side price improvement and changing margin can exceed modeled amounts. The risk model excludes fees and financing. LIMIT/STOP amendments preserve applicable bounds, fill policy and time-in-force. Protective price edits preserve supported expiry and reject custom triggers or unsupported guaranteed and trailing replacements. Cancel-all includes protective orders and can leave positions unprotected. The client must explicitly warn and obtain approval.
 - Position exit updates and cancel-all may span multiple broker requests, **not atomic**. A failure identifies processed IDs; inspect account before continuing. Closing uses live position units fetched just before the request; another client can still race. Risk-reducing closes/cancels do not require fresh price data, but still require kill/live gates and user approval.
 - Read-only references use completed candles, not future data; prior daily session may be Friday on Monday. No calendar/news/strategy logic is implemented.
 
@@ -204,7 +225,7 @@ env -u OANDA_API_TOKEN -u OANDA_ACCOUNT_ID .venv/bin/pytest -q
 .venv/bin/ruff check src tests
 ```
 
-Latest local validation: **105 passed, 1 skipped** (read-only practice integration, not run with credentials). Offline tests use respx and deny unmocked HTTP. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers all twelve tools over stdio without credentials. The optional practice test is **read-only**, never places orders, and skips unless both practice credentials and `RUN_PRACTICE_TESTS=1` are set:
+Offline tests use respx and deny unmocked HTTP. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers all twelve tools over stdio without credentials. The opt-in practice integration is read-only. It requires practice credentials and `RUN_PRACTICE_TESTS=1`.
 
 ```bash
 OANDA_ENV=practice RUN_PRACTICE_TESTS=1 .venv/bin/pytest -q tests/test_integration_practice.py
@@ -217,11 +238,12 @@ No live-account testing is permitted. Passing mocks do not establish broker/acco
 ```text
 src/oanda_mcp/
   config.py models.py client.py instruments.py
-  pricing.py sizing.py safety.py orders.py service.py
+  pricing.py sizing.py safety.py orders.py outcomes.py service.py
   server.py logging_utils.py __init__.py
 tests/
   conftest.py test_client.py test_pricing.py test_sizing.py test_orders.py
-  test_server_tools.py test_mutations.py test_safety_edges.py test_integration_practice.py
+  test_server_tools.py test_mutations.py test_safety_edges.py test_review_regressions.py
+  test_integration_practice.py
 ```
 
 API references: [OANDA v20](https://developer.oanda.com/rest-live-v20/introduction/), [Python MCP SDK](https://github.com/modelcontextprotocol/python-sdk).

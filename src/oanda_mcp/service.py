@@ -3,13 +3,31 @@
 from datetime import datetime
 from decimal import Decimal
 
-from .client import BrokerError, OANDAClient
+from .client import BrokerError, OANDAClient, transaction_id
 from .instruments import Instruments
 from .models import Absolute, CandleQuery, OrderIntent, UnitsSize
-from .orders import Orders
+from .orders import Orders, pending_time_in_force, require_valid_expiry
+from .outcomes import close_result, execution_result, protective_result, result_details, transaction
 from .pricing import candles, dec, price, require_fresh, round_price
 from .safety import SafetyError, broker_id, mutation_allowed
 from .sizing import conversion, floor_units
+
+
+def protective_details(existing, price):
+    existing = existing or {}
+    if existing.get("triggerCondition", "DEFAULT") not in {"DEFAULT", "TRIGGER_DEFAULT"}:
+        raise SafetyError("Cannot replace a protective order with a non-default trigger")
+    if existing.get("guaranteed"):
+        raise SafetyError("Cannot replace a guaranteed stop with a standard stop")
+    tif = existing.get("timeInForce", "GTC")
+    if tif not in {"GTC", "GFD", "GTD"}:
+        raise SafetyError("Unsupported protective order time-in-force")
+    details = {"price": str(price), "timeInForce": tif}
+    if tif == "GTD" and existing.get("gtdTime"):
+        details["gtdTime"] = existing["gtdTime"]
+    if existing.get("clientExtensions") is not None:
+        details["clientExtensions"] = existing["clientExtensions"]
+    return details
 
 
 class TradingService:
@@ -82,6 +100,7 @@ class TradingService:
                     "units": units,
                     "direction": ("buy" if dec(units) > 0 else "sell") if units else None,
                     "price": item.get("price"),
+                    "price_bound": item.get("priceBound"),
                     "time_in_force": item.get("timeInForce"),
                     "expires_at": item.get("gtdTime"),
                     "created_at": item.get("createTime"),
@@ -141,12 +160,10 @@ class TradingService:
                 raise SafetyError("Only DEFAULT-trigger entry orders can be amended safely")
             for exit_name in ("stopLossOnFill", "takeProfitOnFill"):
                 exit_ = original.get(exit_name)
-                if exit_ and ("price" not in exit_ or exit_.get("timeInForce", "GTC") != "GTC"):
-                    raise SafetyError(
-                        "Only standard GTC price-based protective exits can be amended"
-                    )
-            old_stop = original.get("stopLossOnFill", {}).get("price")
-            old_take = original.get("takeProfitOnFill", {}).get("price")
+                if exit_ and (not exit_.get("price") or exit_.get("distance") is not None):
+                    raise SafetyError("Only price-based protective exits can be amended")
+            old_stop = (original.get("stopLossOnFill") or {}).get("price")
+            old_take = (original.get("takeProfitOnFill") or {}).get("price")
             stop_value = stop_loss if stop_loss is not None else old_stop
             take_value = take_profit if take_profit is not None else old_take
             if stop_value is None:
@@ -160,32 +177,39 @@ class TradingService:
                 stop_loss=Absolute(price=stop_value),
                 take_profit=Absolute(price=take_value) if take_value is not None else None,
                 size=UnitsSize(kind="units", units=abs(units)),
-                expires_at=expires_at or original.get("gtdTime"),
+                expires_at=expires_at,
             )
-            payload, preview = await self.orders.build(intent, exclude_id=order_id)
-            for exit_name in ("stopLossOnFill", "takeProfitOnFill"):
-                if exit_name in original and exit_name in payload["order"]:
-                    payload["order"][exit_name] = {
-                        **original[exit_name],
-                        **payload["order"][exit_name],
-                    }
-            # Preserve broker-specific fill policy and client metadata.
-            for key in (
-                "positionFill",
-                "clientExtensions",
-                "tradeClientExtensions",
-                "triggerCondition",
+            payload, preview = await self.orders.build(intent, original=original)
+            order = payload["order"]
+            for key, changed, previous in (
+                ("entry", entry_price, original["price"]),
+                ("stop_loss", stop_loss, old_stop),
+                ("take_profit", take_profit, old_take),
             ):
-                if key in original:
-                    payload["order"][key] = original[key]
-            if expires_at is None and original.get("timeInForce") == "GTC":
-                payload["order"]["timeInForce"] = "GTC"
-                payload["order"].pop("gtdTime", None)
-            raw = await self.client.mutate("PUT", f"/orders/{order_id}", payload)
+                if changed is None and previous is not None and preview[key] != dec(previous):
+                    raise SafetyError(
+                        f"Unchanged {key} cannot be represented at instrument precision"
+                    )
+            for exit_name in ("stopLossOnFill", "takeProfitOnFill"):
+                if exit_name in order:
+                    order[exit_name] = protective_details(
+                        original.get(exit_name), order[exit_name]["price"]
+                    )
+                    require_valid_expiry(order[exit_name], self.orders.clock())
+            require_valid_expiry(order, self.orders.clock())
+            require_valid_expiry(
+                {**original, "timeInForce": pending_time_in_force(original)}, self.orders.clock()
+            )
+            scope = ("entry", order["instrument"])
+            async with self.orders.write_guard(scope):
+                raw = await self.client.mutate("PUT", f"/orders/{order_id}", payload)
+                result = execution_result(raw, order, replaced_id=order_id)
+                self.orders.record_outcome(scope, result)
             return {
+                **result,
                 "amended_order_id": order_id,
+                "replacement_order_id": result["order_id"],
                 "validated_preview": preview,
-                "broker_response": raw,
             }
 
     async def cancel_order(self, order_id=None, all_orders=False, instrument=None):
@@ -201,15 +225,37 @@ class TradingService:
         results = []
         async with self.orders.lock:
             for id_ in ids:
+                scope = ("cancel", id_)
                 try:
-                    raw = await self.client.mutate("PUT", f"/orders/{id_}/cancel")
-                    results.append({"order_id": id_, "broker_response": raw})
+                    async with self.orders.write_guard(scope):
+                        raw = await self.client.mutate("PUT", f"/orders/{id_}/cancel")
+                        cancelled = transaction(raw, "orderCancelTransaction")
+                        rejected = transaction(raw, "orderCancelRejectTransaction")
+                        status = "unknown"
+                        if cancelled and not rejected:
+                            status = "cancelled"
+                        elif rejected and not cancelled:
+                            status = "rejected"
+                        result = {
+                            "order_id": id_,
+                            "status": status,
+                            "transaction_id": transaction_id((cancelled or rejected).get("id")),
+                            **result_details(raw, reconcile=status == "unknown"),
+                        }
+                        self.orders.record_outcome(scope, result)
+                    results.append(result)
+                    if status != "cancelled":
+                        break
                 except BrokerError as error:
                     raise BrokerError(
                         f"Cancel failed/unknown for {id_}; previously processed IDs: "
                         f"{[r['order_id'] for r in results]}; {error}"
                     ) from None
-        return {"cancelled": results}
+        return {
+            "cancelled": [result for result in results if result["status"] == "cancelled"],
+            "results": results,
+            "unattempted_order_ids": ids[len(results) :],
+        }
 
     async def modify_position(self, instrument, stop_loss=None, take_profit=None, side=None):
         mutation_allowed(self.client.settings)
@@ -240,16 +286,14 @@ class TradingService:
                 units = dec(trade["currentUnits"])
                 sign = 1 if units > 0 else -1
                 current = quote["bid"] if units > 0 else quote["ask"]
-                stop = (
-                    stop_loss
-                    if stop_loss is not None
-                    else trade.get("stopLossOrder", {}).get("price")
-                )
-                take = (
-                    take_profit
-                    if take_profit is not None
-                    else trade.get("takeProfitOrder", {}).get("price")
-                )
+                existing_stop = trade.get("stopLossOrder") or {}
+                existing_take = trade.get("takeProfitOrder") or {}
+                if stop_loss is not None and (
+                    trade.get("guaranteedStopLossOrder") or trade.get("trailingStopLossOrder")
+                ):
+                    raise SafetyError("Cannot replace a guaranteed or trailing stop")
+                stop = stop_loss if stop_loss is not None else existing_stop.get("price")
+                take = take_profit if take_profit is not None else existing_take.get("price")
                 if stop is None:
                     raise SafetyError("Every open trade requires a protective stop")
                 stop = round_price(dec(stop), spec.display_precision)
@@ -263,27 +307,44 @@ class TradingService:
                 total_risk += max((dec(trade["price"]) - stop) * sign, Decimal(0)) * abs(units)
                 body = {}
                 if stop_loss is not None:
-                    body["stopLoss"] = {"price": str(stop), "timeInForce": "GTC"}
+                    body["stopLoss"] = protective_details(existing_stop, stop)
                 if take_profit is not None:
-                    body["takeProfit"] = {"price": str(take), "timeInForce": "GTC"}
+                    body["takeProfit"] = protective_details(existing_take, take)
+                for details in body.values():
+                    require_valid_expiry(details, self.orders.clock())
                 updates.append((id_, body))
             total_risk *= conversion(quote, spec, account, "accountLoss")
             if total_risk > self.client.settings.max_risk_per_trade:
                 raise SafetyError("Amended position risk exceeds MAX_RISK_PER_TRADE")
             results = []
             for id_, body in updates:
+                scope = ("protect", id_)
                 try:
                     require_fresh(
                         quote, self.orders.clock(), self.client.settings.stale_data_seconds
                     )
-                    raw = await self.client.mutate("PUT", f"/trades/{id_}/orders", body)
-                    results.append({"trade_id": id_, "broker_response": raw})
+                    for details in body.values():
+                        require_valid_expiry(details, self.orders.clock())
+                    async with self.orders.write_guard(scope):
+                        raw = await self.client.mutate("PUT", f"/trades/{id_}/orders", body)
+                        result = protective_result(raw, id_, body)
+                        self.orders.record_outcome(scope, result)
+                    results.append(result)
+                    if result["reconciliation_required"]:
+                        break
                 except (BrokerError, SafetyError) as error:
                     raise BrokerError(
                         f"Protective update failed/unknown for {id_}; processed trade IDs: "
                         f"{[r['trade_id'] for r in results]}; {error}"
                     ) from None
-            return {"updated_trades": results, "risk_amount": total_risk}
+            return {
+                "updated_trades": [
+                    result for result in results if not result["reconciliation_required"]
+                ],
+                "results": results,
+                "unattempted_trade_ids": [id_ for id_, _ in updates[len(results) :]],
+                "risk_amount": total_risk,
+            }
 
     async def close_position(self, instrument, side, units="ALL"):
         mutation_allowed(self.client.settings)
@@ -294,7 +355,7 @@ class TradingService:
         async with self.orders.lock:
             spec, _ = await self.instruments.resolve(instrument)
             position = (await self.client.get(f"/positions/{spec.name}"))["position"]
-            body = {}
+            body, expected_units = {}, {}
             for selected in ("long", "short") if side == "both" else (side,):
                 available = abs(dec(position[selected]["units"]))
                 if available == 0:
@@ -303,6 +364,7 @@ class TradingService:
                     raise SafetyError("Selected side has no open units")
                 if units.upper() == "ALL":
                     resolved = "ALL"
+                    quantity = available
                 else:
                     try:
                         if units.endswith("%"):
@@ -319,7 +381,12 @@ class TradingService:
                         raise SafetyError("Close quantity rounds to zero or exceeds open units")
                     resolved = str(quantity)
                 body[f"{selected}Units"] = resolved
+                expected_units[selected] = quantity
             if not body:
                 raise SafetyError("Position has no open units")
-            raw = await self.client.mutate("PUT", f"/positions/{spec.name}/close", body)
-            return {"resolved_close": body, "broker_response": raw}
+            scope = ("close", spec.name)
+            async with self.orders.write_guard(scope):
+                raw = await self.client.mutate("PUT", f"/positions/{spec.name}/close", body)
+                result = close_result(raw, body, expected_units)
+                self.orders.record_outcome(scope, result)
+            return result

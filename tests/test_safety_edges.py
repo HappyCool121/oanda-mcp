@@ -9,7 +9,7 @@ import pytest
 import respx
 
 from oanda_mcp.models import OrderIntent
-from oanda_mcp.orders import execution_result
+from oanda_mcp.outcomes import execution_result
 from oanda_mcp.safety import SafetyError
 
 from .conftest import ACCOUNT, BASE
@@ -116,7 +116,8 @@ def test_fill_reduced_and_closed_trade_ids():
                 "tradesClosed": [{"tradeID": "3"}],
                 "price": "1.1",
             }
-        }
+        },
+        {"type": "MARKET", "units": "1000", "timeInForce": "FOK"},
     )
     assert result["status"] == "filled"
     assert result["trade_ids"] == ["3", "2"]

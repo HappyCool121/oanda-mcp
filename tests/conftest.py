@@ -93,7 +93,7 @@ async def broker():
             "pl": "100",
             "marginUsed": "100",
             "marginAvailable": "100000",
-            "marginRate": "0.02",
+            "hedgingEnabled": False,
             "positionValue": "0",
             "openTradeCount": 1,
             "openPositionCount": 1,

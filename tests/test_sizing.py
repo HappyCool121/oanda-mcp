@@ -10,8 +10,9 @@ async def test_risk_sizing_math_and_rr(broker, intent_data):
     intent_data["size"] = {"kind": "risk", "risk_amount": "100", "currency": "USD"}
     intent_data["stop_loss"]["value"] = "0.002"
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    assert result["preview"]["quantity"] == Decimal("50000")
-    assert result["preview"]["risk_amount"] == Decimal("100")
+    assert result["preview"]["quantity"] == Decimal("43478")
+    assert result["preview"]["risk_amount"] == Decimal("86.95600")
+    assert result["preview"]["modeled_stop_risk"] == Decimal("99.99940")
     assert result["preview"]["risk_reward"] == Decimal("3")
 
 
@@ -20,8 +21,8 @@ async def test_non_account_quote_conversion_and_rounding(broker, intent_data):
     broker.conversions = [{"currency": "USD", "accountLoss": "0.9", "positionValue": "0.91"}]
     intent_data["size"] = {"kind": "risk", "risk_amount": "1", "currency": "EUR"}
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    assert result["preview"]["quantity"] == Decimal("1111")
-    assert result["preview"]["risk_amount"] == Decimal("0.9999")
+    assert result["preview"]["quantity"] == Decimal("854")
+    assert result["preview"]["modeled_stop_risk"] == Decimal("0.99918")
 
 
 async def test_missing_conversion_fails_closed(broker, intent_data):
@@ -39,10 +40,10 @@ async def test_currency_mismatch_refused(broker, intent_data):
 async def test_percent_nav_risk_and_default_risk(broker, intent_data):
     intent_data["size"] = {"kind": "percent_nav", "percent": "0.25"}
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    assert result["preview"]["risk_amount"] == 25
+    assert result["preview"]["modeled_stop_risk"] == Decimal("24.999")
     intent_data["size"] = {"kind": "risk"}
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    assert result["preview"]["risk_amount"] == 25
+    assert result["preview"]["modeled_stop_risk"] == Decimal("24.999")
 
 
 async def test_default_units(broker, intent_data):
