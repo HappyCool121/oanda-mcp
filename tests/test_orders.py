@@ -37,6 +37,8 @@ async def test_exact_prepare_confirm_payload(
             "timeInForce": "FOK" if kind == "market" else "GTD",
             "stopLossOnFill": {"price": stop, "timeInForce": "GTC"},
             "takeProfitOnFill": {"price": take, "timeInForce": "GTC"},
+            "clientExtensions": {"tag": "bot:unknown"},
+            "tradeClientExtensions": {"tag": "bot:unknown"},
         }
     }
     if kind == "market":

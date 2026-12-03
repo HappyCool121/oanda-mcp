@@ -419,11 +419,12 @@ async def test_run_listener_e2e_margin_call_preempts_50_alerts_and_reconnect_rep
             )
         # Subsequent connections: heartbeat at 404.
         lines = [heartbeat(404)]
-        return httpx.Response(
-            200, content="\n".join(json.dumps(x) for x in lines).encode() + b"\n"
-        )
+        return httpx.Response(200, content="\n".join(json.dumps(x) for x in lines).encode() + b"\n")
 
     respx.get(BASE + ACCOUNT + "/summary").mock(side_effect=summary_handler)
+    respx.get(BASE + ACCOUNT + "/openTrades").mock(
+        return_value=httpx.Response(200, json={"trades": []})
+    )
     respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(side_effect=idrange_handler)
     respx.get(
         "https://stream-fxpractice.oanda.com/v3/accounts/test-account/transactions/stream"

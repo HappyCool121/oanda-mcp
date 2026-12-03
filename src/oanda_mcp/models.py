@@ -59,6 +59,10 @@ class RiskReward(Model):
     ratio: Positive
 
 
+class TrailingStop(Model):
+    distance_pips: Positive
+
+
 Entry = Annotated[Absolute | RelativeEntry, Field(discriminator="kind")]
 Exit = Annotated[Absolute | Distance | RiskReward, Field(discriminator="kind")]
 
@@ -88,13 +92,18 @@ class OrderIntent(Model):
     order_type: Literal["market", "limit", "stop"] = "market"
     entry: Entry | None = None
     take_profit: Exit | None = None
-    stop_loss: Exit
+    stop_loss: Exit | None = None
+    trailing_stop: TrailingStop | None = None
     size: Size | None = None
     expires_at: datetime | None = None
     expires_in_seconds: int | None = Field(default=None, gt=0)
+    strategy: str | None = None
+    bot: str | None = None
 
     @model_validator(mode="after")
     def coherent(self):
+        if self.stop_loss is None and self.trailing_stop is None:
+            raise ValueError("Order requires stop_loss and/or trailing_stop")
         if self.order_type != "market" and self.entry is None:
             raise ValueError("Pending orders require entry")
         if self.order_type == "market" and self.entry is not None:
@@ -136,6 +145,22 @@ class CandleQuery(Model):
         return self
 
 
+def _optional_positive_decimal(value) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        parsed = Decimal(str(value))
+    except (ArithmeticError, ValueError):
+        return None
+    if not parsed.is_finite() or parsed <= 0:
+        return None
+    return parsed
+
+
 class InstrumentSpec(Model):
     name: str
     display_name: str
@@ -145,6 +170,8 @@ class InstrumentSpec(Model):
     trade_units_precision: int
     minimum_trade_size: Positive
     maximum_order_units: Positive
+    minimum_trailing_stop_distance: Positive | None = None
+    maximum_trailing_stop_distance: Positive | None = None
 
     @classmethod
     def from_broker(cls, raw: dict):
@@ -157,4 +184,10 @@ class InstrumentSpec(Model):
             trade_units_precision=raw["tradeUnitsPrecision"],
             minimum_trade_size=raw["minimumTradeSize"],
             maximum_order_units=raw["maximumOrderUnits"],
+            minimum_trailing_stop_distance=_optional_positive_decimal(
+                raw.get("minimumTrailingStopDistance")
+            ),
+            maximum_trailing_stop_distance=_optional_positive_decimal(
+                raw.get("maximumTrailingStopDistance")
+            ),
         )

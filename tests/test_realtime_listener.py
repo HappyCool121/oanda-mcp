@@ -133,6 +133,9 @@ async def harness(tmp_path):
             200, json={"account": {"currency": "SGD", "lastTransactionID": "100"}}
         )
     )
+    respx.get(BASE + ACCOUNT + "/openTrades").mock(
+        return_value=httpx.Response(200, json={"trades": []})
+    )
     yield state
     await rest.close()
     store.close()
@@ -164,6 +167,9 @@ def mock_sinceid(state, transactions, page_size=None, last="auto"):
         return httpx.Response(404, json={})
 
     respx.get(BASE + ACCOUNT + "/summary").mock(side_effect=summary)
+    respx.get(BASE + ACCOUNT + "/openTrades").mock(
+        return_value=httpx.Response(200, json={"trades": []})
+    )
     respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(side_effect=idrange)
     respx.get(url__regex=BASE + ACCOUNT + r"/transactions/\d+$").mock(side_effect=one)
     return state["replays"]
@@ -330,7 +336,7 @@ async def test_unknown_cancel_is_described_with_read_only_lookups(harness):
     await run_until_closed(listener)
     await settle(harness, listener)
     (subject,) = subjects(harness["store"])
-    assert "USD/JPY stop-loss order 77 for trade 9 cancelled (CLIENT_REQUEST)" in subject
+    assert "USD/JPY stop-loss removed (trade 9)" in subject
     assert all(call.request.method == "GET" for call in respx.calls)
 
 

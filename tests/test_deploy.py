@@ -33,6 +33,24 @@ def test_launchers_parse_and_point_at_stable_install(name):
         assert "export OANDA_TRADING_DISABLED=1" in text
         assert "OANDA_LISTENER_DB" in text
         assert 'oanda-listener" skip-gap "$@"' in text
+    if name == "launch-mcp":
+        assert "OANDA_AUTONOMY" in text
+        assert "OANDA_ACTION_JOURNAL_PATH" in text
+
+
+def test_guardrails_example_exists_and_keeps_v3_limits_off_by_default():
+    text = (DEPLOY / "guardrails.env.example").read_text()
+    assert "MAX_TOTAL_OPEN_RISK=" in text
+    assert "MAX_TOTAL_OPEN_RISK_PCT_NAV=" in text
+    assert "OANDA_AUTONOMY" in text
+    # Every optional cap must ship unset/empty by default.
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("MAX_TOTAL_OPEN_RISK="):
+            assert stripped == "MAX_TOTAL_OPEN_RISK="
+        if stripped.startswith("MAX_TOTAL_OPEN_RISK_PCT_NAV="):
+            assert stripped == "MAX_TOTAL_OPEN_RISK_PCT_NAV="
+        assert not stripped.startswith("OANDA_AUTONOMY=protective")
 
 
 def test_install_includes_skip_gap_and_refuses_symlink(tmp_path):

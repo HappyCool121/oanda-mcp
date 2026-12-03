@@ -61,6 +61,7 @@ class ListenerConfig:
     stream_base: str = PRACTICE_STREAM
     heartbeat_timeout: float = 15.0
     group_window: float = 2.0
+    exit_change_window: float = 3.0
     delayed_after_seconds: float = 60.0
     delivery_timeout: float = 30.0
     max_outbox: int = 5000
@@ -85,9 +86,7 @@ class ListenerConfig:
             default_bot=valid_bot(os.environ.get("OANDA_EVENTS_DEFAULT_BOT") or DEFAULT_BOT),
             default_chat=valid_chat(os.environ.get("OANDA_EVENTS_DEFAULT_CHAT", DEFAULT_CHAT)),
             max_outbox=max(10, int(os.environ.get("OANDA_LISTENER_MAX_OUTBOX") or 5000)),
-            max_alert_outbox=max(
-                10, int(os.environ.get("OANDA_LISTENER_MAX_ALERT_OUTBOX") or 200)
-            ),
+            max_alert_outbox=max(10, int(os.environ.get("OANDA_LISTENER_MAX_ALERT_OUTBOX") or 200)),
             alert_outbox_ttl_hours=_positive_float("OANDA_LISTENER_ALERT_OUTBOX_TTL_HOURS", None),
             alert_backfill_max_hours=_positive_float(
                 "OANDA_LISTENER_ALERT_BACKFILL_MAX_HOURS", 168.0

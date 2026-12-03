@@ -25,6 +25,8 @@ def spec(name="EUR_USD", **changes):
         "tradeUnitsPrecision": 0,
         "minimumTradeSize": "1",
         "maximumOrderUnits": "100000000",
+        "minimumTrailingStopDistance": "0.00050",
+        "maximumTrailingStopDistance": "1.00000",
     }
     if name == "SPX500_USD":
         data.update(
@@ -33,6 +35,8 @@ def spec(name="EUR_USD", **changes):
             tradeUnitsPrecision=1,
             minimumTradeSize="0.1",
             marginRate="0.05",
+            minimumTrailingStopDistance="0.5",
+            maximumTrailingStopDistance="10000.0",
         )
     data.update(changes)
     return data
@@ -62,6 +66,7 @@ def isolated_environment(monkeypatch, request):
 def isolated_listener_db(isolated_environment, monkeypatch, tmp_path):
     # Tests never touch ~/.local/share/oanda-mcp or a real Orca CLI.
     monkeypatch.setenv("OANDA_LISTENER_DB", str(tmp_path / "listener.sqlite3"))
+    monkeypatch.setenv("OANDA_ACTION_JOURNAL_PATH", str(tmp_path / "action-journal.jsonl"))
     monkeypatch.setenv("ORCA_CLI_COMMAND", "/nonexistent/orca-for-tests")
 
 
@@ -89,6 +94,7 @@ async def broker():
         timestamp=now.isoformat(),
         pending=[],
         positions=[],
+        open_trades=[],
         posted=[],
         puts=[],
         account={
@@ -125,6 +131,9 @@ async def broker():
     )
     respx.get(BASE + ACCOUNT + "/openPositions").mock(
         side_effect=lambda r: httpx.Response(200, json={"positions": state.positions})
+    )
+    respx.get(BASE + ACCOUNT + "/openTrades").mock(
+        side_effect=lambda r: httpx.Response(200, json={"trades": state.open_trades})
     )
 
     def pricing(request):

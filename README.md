@@ -1,4 +1,4 @@
-# OANDA execution MCP (v2)
+# OANDA execution MCP (v3)
 
 **PRACTICE ACCOUNTS ONLY. Not production-audited. Trading can lose more than a planned stop risk; gaps, slippage, financing and conversion changes are not guaranteed away. No live account was used to build or test this server.**
 
@@ -33,8 +33,9 @@ When using the stable launcher `~/.local/share/oanda-mcp/bin/launch-mcp` (which 
 
 - Override the file path with `OANDA_CONFIG_FILE` (fails closed if set to a missing or unreadable path).
 - **Practice-only pinning always wins:** `launch-mcp` enforces `unset OANDA_ALLOW_LIVE` and `export OANDA_ENV=practice` after sourcing `guardrails.env`.
-- **Monotonic kill switch:** `guardrails.env` may tighten `OANDA_TRADING_DISABLED` from `0` to `1`, but can never enable writes (`1` → `0`) for a read-only caller.
-- Restart running MCP / bot sessions after editing `guardrails.env`. See `docs/DEPLOY.md` for a full example.
+- **Monotonic kill switches:** `guardrails.env` may tighten `OANDA_TRADING_DISABLED` (`0` → `1`) or downgrade `OANDA_AUTONOMY` (`protective` → `off`), but can never enable writes or autonomy for a caller that did not opt in.
+- **Universal multi-bot identity:** per-bot launchers export `OANDA_BOT_NAME=<bot>` (which takes precedence over tool arguments), while shared launchers (`launch-shared`) leave `OANDA_BOT_NAME` unset so each bot passes its name explicitly via the `bot` argument.
+- Restart running MCP / bot sessions after editing `guardrails.env`. See `deploy/guardrails.env.example` and `docs/DEPLOY.md` for a full example.
 
 ### Claude Desktop (`claude_desktop_config.json`)
 
@@ -85,35 +86,37 @@ pi mcp list
 
 Use `/reload` and `/mcp` to reconnect/inspect. The client must **show the preview, ask the human, and only then invoke `place_order`**. Require client-level approval for *all* destructive tools, including amend/cancel/close. A token binds a payload; it cannot prove a human approved it. Do not give an autonomous strategy blanket tool approval.
 
-## MCP tools (22 total)
+## MCP tools (24 total)
 
-### Trading and account tools (13)
+### Trading and account tools (14)
 
 | Tool | Arguments / behavior |
 | --- | --- |
 | `get_price` | Optional `instrument`; bid, ask, mid, spread, time, age, `stale`, tradeable. |
 | `get_candles` | `query`: instrument, granularity, `count` **or** timezone-aware `from` + `to`, `price` M/B/A. Completed only by default. `include_incomplete=true` explicitly returns flagged forming bars; helpers still use completed bars only. |
-| `get_instruments` | Optional instrument; display name, pip location/precision, margin, units precision/min/max. Catalog cached for 5 minutes. |
+| `get_instruments` | Optional instrument; display name, pip location/precision, margin, units precision/min/max, and `minimum_trailing_stop_distance` / `maximum_trailing_stop_distance`. Catalog cached for 5 minutes. |
 | `get_account` | Balance, NAV, realized/unrealized P&L, margin, trade/position/order counts, currency. |
-| `get_orders` | Pending orders, optional instrument, normalized side/prices/bounds/exits/IDs. |
+| `get_orders` | Pending orders, optional instrument, normalized side/prices/bounds/exits (including `trailing_stop`, `distance`, `trailing_stop_value`)/IDs. |
 | `get_positions` | Open positions, optional instrument, long/short units, average prices, P&L, trade IDs. |
-| `get_daily_summary` | Optional ISO `start` and `end`. Session P&L breakdown (trading P&L, financing, commission, guaranteed execution fees, dividend adjustments, net realized P&L), normalized fills, sanitized account snapshot (no account ID), open positions, pending orders, guardrail headroom, and `truncated` flag. Defaults to the current FX session, or the just-completed 24h FX session when called within 3 hours of rollover (stepping back over weekend rollovers to Friday). Read-only. |
-| `prepare_order` | Required `intent` (described below), plus optional one-tap approval arguments `reference_price`, `max_drift_pips`, `approval_item_id`. Returns read-only `preview` (including `modeled_risk_pct_nav` and `guardrails`), `preview_table`, exact `order_request`, `canonical_intent`, `approval_context`, single-use `confirmation_token`, `expires_at`, and `confirmation_required`. **Never POSTs.** |
-| `place_order` | Required `confirmation_token`; revalidates price, account, exposure, duplicates, approval dedup, and all guardrails, then submits the unchanged prepared payload once. Returns broker status and real IDs. |
-| `modify_order` | `order_id`, optional `entry_price`, `take_profit`, `stop_loss`, timezone-aware `expires_at`; at least one. Pending entry LIMIT/STOP with full safety and guardrail revalidation. Returns original and replacement IDs and broker outcome. |
-| `cancel_order` | Exactly one `order_id` **or** `all_orders=true`. An optional instrument filters the explicit all case. |
-| `modify_position` | Instrument, absolute `stop_loss` and/or `take_profit`, optional long/short `side`. Validates all selected trades then PUTs `/trades/{id}/orders`; profitable trailing protective price updates are allowed. |
-| `close_position` | Instrument, `side` long/short/both, string `units` ALL, explicit number, or `50%`. Both sides requires ALL. Fractions floor to instrument units precision. Reports each requested side's outcome. |
+| `get_risk_snapshot` | Read-only live open-risk breakdown across all open trades and pending entry orders: risk per trade (to nearest stop, using current `trailingStopValue` for trailing stops), per pending entry, per instrument, and in total (in account currency + `% NAV`), plus unprotected trades and open-risk cap headroom. |
+| `get_daily_summary` | Optional ISO `start` and `end`, plus optional `bot` and `strategy` filters. Session P&L breakdown (trading P&L, financing, commission, guaranteed execution fees, dividend adjustments, net realized P&L), normalized fills (with `bot` and `strategy` tags), sanitized account snapshot (no account ID), open positions, pending orders, guardrail & open-risk headroom, and `truncated` flag. Defaults to the current FX session, or the just-completed 24h FX session when called within 3 hours of rollover (stepping back over weekend rollovers to Friday). Read-only. |
+| `prepare_order` | Required `intent` (fixed `stop_loss` and/or `trailing_stop: {distance_pips}`), optional `strategy` and `bot` tags (`OANDA_BOT_NAME` > `bot` arg > `unknown`), plus optional one-tap approval arguments `reference_price`, `max_drift_pips`, `approval_item_id`. Returns read-only `preview` (including trailing distance in pips/price + starting trigger, `modeled_risk_pct_nav`, `bot`, `strategy`, and `guardrails`), `preview_table`, exact `order_request` (with `clientExtensions` + `tradeClientExtensions`), `canonical_intent`, `approval_context`, single-use `confirmation_token`, `expires_at`, and `confirmation_required`. **Never POSTs.** |
+| `place_order` | Required `confirmation_token`; revalidates price, account, exposure, duplicates, approval dedup, and all guardrails (including `MAX_TOTAL_OPEN_RISK` / `MAX_TOTAL_OPEN_RISK_PCT_NAV` when set), then submits the unchanged prepared payload once. Returns broker status and real IDs. |
+| `modify_order` | `order_id`, optional `entry_price`, `take_profit`, `stop_loss`, timezone-aware `expires_at`; optional `prepare_only` / `confirmation_token`. Pending entry LIMIT/STOP with full safety and guardrail revalidation. Always requires owner approval (never autonomous). |
+| `cancel_order` | Exactly one `order_id` **or** `all_orders=true` (optional `instrument` filter), plus optional `reason`, `bot`, `prepare_only`, `confirmation_token`. Under `OANDA_AUTONOMY=protective`, cancelling pending **entry** orders only (`LIMIT`/`STOP`/`MARKET_IF_TOUCHED`) runs autonomously with a non-empty `reason`; cancelling protective orders or mixed `all_orders` fails closed and requires owner approval. |
+| `modify_position` | Instrument, optional `stop_loss`, `take_profit`, `side`, `trailing_stop_pips`, `remove_trailing_stop`, plus optional `reason`, `bot`, `prepare_only`, `confirmation_token`. Preserves existing trailing stops unless explicitly modified/removed; refuses removing a trailing stop unless a fixed stop-loss remains; keeps guaranteed-stop refusal intact. Under `OANDA_AUTONOMY=protective`, strictly tightening/adding stops or adding/tightening trailing stops runs autonomously with a non-empty `reason`; widening, removing stops, `take_profit` edits, or mixed multi-trade effects require owner approval. |
+| `close_position` | Instrument, `side` long/short/both, string `units` ALL, explicit number, or `50%`, plus optional `reason`, `bot`, `prepare_only`, `confirmation_token`. Both sides requires ALL. Under `OANDA_AUTONOMY=protective`, partial or full closes run autonomously with a non-empty `reason`. |
 
 Numbers are returned as decimal strings to avoid binary floating-point surprises. Errors are MCP tool errors; never interpret an error or an unknown transport outcome as a fill.
 
-### History, events and alerts tools (9)
+### History, journal, events and alerts tools (10)
 
 | Tool | Arguments / behavior |
 | --- | --- |
 | `get_transactions` | Exactly one of `since_id` **or** `start` (+ optional `end`); optional `types` (OANDA transaction types, e.g. `ORDER_FILL`); `limit` 1-1000 (default 100). Pages `sinceid` / `idrange`. Returns `next_since_id` (the last returned row: pass it as the next `since_id` to continue without skipping) and `broker_last_transaction_id` (OANDA's high-water mark, **not** a cursor). Balance, account and user ID fields are removed. Read-only. |
-| `get_trade_history` | Closed trades, newest first: units, open/close price, realized P&L, financing, times, closing transaction IDs. Optional `instrument`, `count` 1-500, and ISO `start`/`end` filtering by `closeTime` (scans up to 10 pages of 500 closed trades and sets `truncated=true` if older pages remain). Read-only. |
-| `subscribe_events` | `bot`, optional `chat_id` (from `orca bot chats`), optional `event_kinds`, optional `instruments`. Adds a routing rule for the listener. Note: `margin_call` covers `MARGIN_CALL_ENTER`/`EXTEND`/`EXIT`; `margin_closeout` covers forced liquidation fills (`MARKET_ORDER_MARGIN_CLOSEOUT`). |
+| `get_trade_history` | Closed trades, newest first: units, open/close price, realized P&L, financing, times, closing transaction IDs, `bot`, and `strategy`. Optional `instrument`, `bot`, `strategy`, `count` 1-500, and ISO `start`/`end` filtering by `closeTime` (scans up to 10 pages of 500 closed trades and sets `truncated=true` if older pages remain). Read-only. |
+| `get_action_journal` | Read-only local journal of autonomous protective actions executed under `OANDA_AUTONOMY=protective`, newest first (stored with `0600` permissions under `~/.local/share/oanda-mcp/action-journal.jsonl`, overridable via `OANDA_ACTION_JOURNAL_PATH` / `OANDA_DATA_DIR`). Optional filters: `limit` (1-500), `bot`, `instrument`, `tool`, `start`, `end`. |
+| `subscribe_events` | `bot`, optional `chat_id` (from `orca bot chats`), optional `event_kinds`, optional `instruments`. Adds a routing rule for the listener. Subscriptions with no `event_kinds` filter receive all kinds including `exit_changed` and `unprotected_trade`. Note: `margin_call` covers `MARGIN_CALL_ENTER`/`EXTEND`/`EXIT`; `margin_closeout` covers forced liquidation fills (`MARKET_ORDER_MARGIN_CLOSEOUT`). |
 | `list_event_subscriptions` | All subscriptions, optionally for one `bot`. |
 | `unsubscribe_events` | `subscription_id`. |
 | `set_price_alert` | `instrument`, `direction` above/below, `price`, optional `note`, `expires_at`, `bot` (+ `chat_id`). Returns the current bid/ask and whether the condition is already met. |
@@ -134,7 +137,7 @@ The subscription, alert and status tools only touch the local listener database 
 
 See `docs/BOT_WORKFLOW.md` for the complete universal Orca bot workflow and Tue–Sat 06:30 SGT daily summary automation recipe.
 
-## Real-time events: `oanda-listener` (v2)
+## Real-time events: `oanda-listener` (v3)
 
 `oanda-listener run` is a long-running, **read-only**, **practice-only** process. It refuses to start unless `OANDA_ENV=practice` and both credentials are set. Its REST client refuses any non-GET request.
 
@@ -144,18 +147,21 @@ See `docs/BOT_WORKFLOW.md` for the complete universal Orca bot workflow and Tue�
   - A single-ID skip matching an already-open single-ID gap (`oanda-listener skip-gap --from N --to N`) works offline unless `--verify` is passed.
   - Multi-ID ranges (`--to > --from`) or `--verify` require practice credentials and run **two-stage read-only verification** against OANDA (`/summary`, `/transactions/idrange` in 500-ID chunks, and per-ID `GET /transactions/{id}`), failing closed if any transaction exists or any lookup errors.
   - Supports `--dry-run` (verify without writing) and `--max-range` (default `100`, hard ceiling `1000`). Use the stable wrapper `~/.local/share/oanda-mcp/bin/skip-gap`.
-- **Forwarded events & margin-call routing:** forwards `ORDER_FILL` (with reason: take-profit, stop-loss, trailing stop, market, limit, stop entry, margin closeout …), `ORDER_CANCEL` (with OANDA's reason), and `MARGIN_CALL_ENTER` / `MARGIN_CALL_EXTEND` / `MARGIN_CALL_EXIT`. Everything else is dropped (`HEARTBEAT`, `DAILY_FINANCING`, order creates, etc.).
+- **Forwarded events, exit folding & unprotected-trade alerts:**
+  - Forwards `ORDER_FILL` (including parsed `bot` and `strategy` tags from client extensions), `ORDER_CANCEL` (entry orders), `MARGIN_CALL_ENTER` / `MARGIN_CALL_EXTEND` / `MARGIN_CALL_EXIT`, folded `exit_changed` notifications, and `unprotected_trade` warnings.
+  - **One message per exit change (`exit_changed`):** folds OANDA cancel-and-replace pairs (`ORDER_CANCEL` with `CLIENT_REQUEST_REPLACED` + replacement `STOP_LOSS_ORDER` / `TAKE_PROFIT_ORDER` / `TRAILING_STOP_LOSS_ORDER`) into a single human-readable line (e.g. `XAG/USD stop-loss moved 44.218 → 44.944 (trade 27)`), reports exits added or removed later, keeps fill-time (`ON_FILL`) exit creations quiet, and coalesces bursts arriving within ~3 seconds into one message with one line per trade (e.g. `Stop-losses moved on 5 trades`) and zero raw "order cancelled" noise.
+  - **Unprotected-trade alert (`unprotected_trade`):** detects open trades with neither a fixed stop-loss nor a trailing stop on startup (`/openTrades` reconciliation) and from live transactions (trade opened without stop, or stop removed), deduplicated **once per trade** in SQLite (`unprotected_alerts`).
   - **Margin-call hardening:** `MARGIN_CALL_*` events never fold with any other event (even in the same `batchID`), flush immediately (`0s` window instead of `2s`), carry Priority 0 with critical outbox reserve headroom, pass instrument filters as account-wide events, and render enriched status/action text (including `#extensionNumber` on `MARGIN_CALL_EXTEND`). `margin_closeout` fills (`MARKET_ORDER_MARGIN_CLOSEOUT`) also receive Priority 0 and critical outbox reserve.
-- **Grouping:** non-margin-call events in the same OANDA batch (unless naming disjoint trades), or for the same trade within 2 seconds of broker time, fold into one message (e.g., take-profit fill + stop-loss `LINKED_TRADE_CLOSED`).
+- **Grouping:** non-margin-call events in the same OANDA batch (unless naming disjoint trades), or for the same trade within 2 seconds of broker time, fold into one message (e.g., take-profit fill + stop-loss `LINKED_TRADE_CLOSED`). Exit changes coalesce across trades/instruments over a 3-second burst window.
 - **Delivery (at-least-once, priority-ordered):** each message is written to an on-disk SQLite outbox with a priority tier, then sent via the local Orca CLI (`ORCA_CLI_COMMAND`, falling back to `orca`). Every body begins with `event-id: <id>` (`oanda-tx-<first tx id>`, `oanda-alert-<id>`, `oanda-gap-<id>`). Only exit 0 **with** a type-checked JSON receipt (`ok: true`, non-empty `result.messageId`) counts as delivered. Retries back off from 5s doubling to 5 min per recipient.
   - **Three priority tiers:** `Priority 0` (critical: `margin_call`, `margin_closeout`, `listener` gap incidents) → `Priority 1` (high: normal fills and cancels) → `Priority 2` (normal: `price_alert`). Delivery preserves chronological order within each tier per recipient while letting higher-priority emergencies preempt backlogged lower tiers even if a lower tier is in retry backoff.
 - **Routing:** subscriptions specify `(bot, optional chat_id, optional event_kinds, optional instruments)`. Only the listener's own startup seeds the default subscription (`OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT`, default `anda` in `01b34d60-1ebe-4729-ad44-daea7f136783`), once per database; `status`, `check-stale`, and MCP tools never seed.
 - **Capacity, backpressure, and bounded alert outbox:**
   - Transaction outbox cap: `OANDA_LISTENER_MAX_OUTBOX` (default `5000`, minimum `10`), persisted on startup. Subscriptions cannot outnumber this cap. When full, normal transaction processing pauses and the checkpoint holds so OANDA replays them later. Priority 0 emergencies reserve extra critical headroom above `max_outbox` so fills or alerts never block margin calls or closeouts.
   - Independent price-alert outbox cap: `OANDA_LISTENER_MAX_ALERT_OUTBOX` (default `200`, minimum `10`, with at most 50 active price alerts). Queued price alerts never starve transaction processing. On overflow, the oldest queued `price_alert` rows are evicted and counted in `dropped_alert_messages` / `last_alert_drop_at`. Optional `OANDA_LISTENER_ALERT_OUTBOX_TTL_HOURS` prunes aged queued alerts and records the same drop metrics.
-- **Schema v2 & atomic migration:** new databases initialize at schema version `2` with environment + hashed account binding in one write transaction. Existing schema `1` databases migrate atomically in a single `BEGIN IMMEDIATE` transaction via `oanda-listener migrate` (idempotent) or automatically on listener startup (`oanda-listener run`). Read-only tools (`status`, `check-stale`, MCP tools) never mutate or migrate a v1 database. A lock file beside the canonicalized database path allows one listener per database.
+- **Schema v3 & atomic migration:** new databases initialize at schema version `3` with environment + hashed account binding in one write transaction. Existing schema `1` or `2` databases migrate atomically in a single `BEGIN IMMEDIATE` transaction via `oanda-listener migrate` (idempotent) or automatically on listener startup (`oanda-listener run`). Non-migrating tools (`status`, `check-stale`, and MCP listener tools) remain compatible with schema `2` databases without mutating them (since v3 only adds the listener-only `unprotected_alerts` table), while still refusing schema `1` and unknown versions. A lock file beside the canonicalized database path allows one listener per database.
 
-Event kinds for filters: `fill`, `take_profit`, `stop_loss`, `trailing_stop`, `market`, `limit`, `stop_entry`, `market_if_touched`, `margin_closeout`, `fill_other`, `cancel`, `margin_call`, `price_alert`, `listener`.
+Event kinds for filters: `fill`, `take_profit`, `stop_loss`, `trailing_stop`, `market`, `limit`, `stop_entry`, `market_if_touched`, `margin_closeout`, `fill_other`, `cancel`, `exit_changed`, `margin_call`, `price_alert`, `unprotected_trade`, `listener`.
 
 ### Price alerts and M1 sleep backfill
 
@@ -200,7 +206,7 @@ The precheck fails closed on a missing, corrupt, unreadable, unmigrated, or lock
 
 ## Intent language
 
-`direction`: buy/sell. `order_type`: market/limit/stop (default market). A mandatory `stop_loss` makes risk measurable; `take_profit` is optional. Market entry is executable ask/bid; omit `entry`. Pending orders require:
+`direction`: buy/sell. `order_type`: market/limit/stop (default market). Every order requires at least one protective stop: fixed `stop_loss` and/or native `trailing_stop: {"distance_pips": "15"}` (validated against the instrument's `minimumTrailingStopDistance` and `maximumTrailingStopDistance`, serialized as `trailingStopLossOnFill`). Risk is modeled from whichever stop is nearer to entry. `take_profit` is optional. Market entry is executable ask/bid; omit `entry`. Pending orders require:
 
 - `entry: {"kind":"absolute","price":"1.08000"}`, or
 - `{ "kind": "previous_candle_low" | "previous_candle_high" | "last_completed_close" | "yesterday_high" | "yesterday_low", "granularity": "M15", "offset_pct": "0" }`.
@@ -318,6 +324,11 @@ Credentials come **only** from environment variables; tokens are sent only as `A
 | `DAILY_LOSS_MODE` | `realized_plus_unrealized_drawdown` | How daily loss is calculated: `realized`, `realized_plus_unrealized_drawdown` (ignores unrealized profit), or `net_daily` (realized + unrealized). |
 | `DAILY_LOSS_INCLUDE_PROSPECTIVE` | `0` | When `1`, rejects orders if `daily_loss + modeled_stop_risk > MAX_DAILY_LOSS`. |
 | `APPROVAL_MAX_DRIFT_PIPS` | `25` | Default maximum drift in instrument pips allowed between `reference_price` and current quote on one-tap `prepare_order` re-prepare. |
+| `MAX_TOTAL_OPEN_RISK` | unset (disabled) | Optional cap in account currency across all open trades (to nearest stop/trailing trigger) + pending entry orders + new order. Any unprotected open trade/pending entry counts as unlimited risk and blocks new entries while set. |
+| `MAX_TOTAL_OPEN_RISK_PCT_NAV` | unset (disabled) | Optional cap as percentage of current NAV (0–100]. Combined with `MAX_TOTAL_OPEN_RISK` using the tighter effective cap. |
+| `OANDA_AUTONOMY` | `off` | Approval level: `off` (default; v2 behavior) or `protective` (allows provably protective `modify_position`, `close_position`, and entry-only `cancel_order` without a confirmation token when a non-empty `reason` is supplied). Invalid values fail closed. |
+| `OANDA_BOT_NAME` | unset (`unknown`) | Bot identity pinned by a per-bot launcher; takes precedence over tool `bot` arguments across client extensions and the action journal. |
+| `OANDA_ACTION_JOURNAL_PATH` | `~/.local/share/oanda-mcp/action-journal.jsonl` | Path to the `0600` append-only JSONL journal of autonomous protective actions (also respects `OANDA_DATA_DIR` / `OANDA_MCP_HOME`). |
 
 Guardrails are enforced on `prepare_order`, `place_order`, and `modify_order`. Pure-reducing market orders (`estimated_units_opened == 0`) bypass entry guardrails so reducing risk is never blocked.
 
@@ -344,7 +355,7 @@ env -u OANDA_API_TOKEN -u OANDA_ACCOUNT_ID .venv/bin/pytest -q
 /bin/sh -n deploy/bin/launch-mcp deploy/bin/launch-listener deploy/bin/check-stale deploy/bin/skip-gap deploy/install.sh
 ```
 
-Offline tests use respx and deny unmocked HTTP, never touch `~/.local/share` (each test gets its own `OANDA_LISTENER_DB`), and never run the real Orca CLI. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers all 22 tools over stdio without credentials. The opt-in practice integration is read-only. It requires practice credentials and `RUN_PRACTICE_TESTS=1`.
+Offline tests use respx and deny unmocked HTTP, never touch `~/.local/share` (each test gets its own `OANDA_LISTENER_DB` and `OANDA_ACTION_JOURNAL_PATH`), and never run the real Orca CLI. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers all 24 tools over stdio without credentials. The opt-in practice integration is read-only. It requires practice credentials and `RUN_PRACTICE_TESTS=1`.
 
 ```bash
 OANDA_ENV=practice RUN_PRACTICE_TESTS=1 .venv/bin/pytest -q tests/test_integration_practice.py

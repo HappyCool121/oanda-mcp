@@ -189,7 +189,7 @@ def test_cli_migrate_v1_to_v2_is_atomic_backfills_and_idempotent(tmp_path, monke
     with pytest.raises(SystemExit) as first:
         cli.main(["migrate"])
     assert first.value.code == 0
-    assert "from schema 1 to schema 2" in capsys.readouterr().out
+    assert f"from schema 1 to schema {SCHEMA_VERSION}" in capsys.readouterr().out
 
     # Verify backfilled priorities, kinds, index, alerts.delayed, and schema_version.
     store = Store(path, binding=BINDING)
@@ -220,7 +220,7 @@ def test_cli_migrate_v1_to_v2_is_atomic_backfills_and_idempotent(tmp_path, monke
     with pytest.raises(SystemExit) as second:
         cli.main(["migrate"])
     assert second.value.code == 0
-    assert "already at schema 2" in capsys.readouterr().out
+    assert f"already at schema {SCHEMA_VERSION}" in capsys.readouterr().out
 
 
 def test_prepare_store_auto_migrates_v1_and_checks_binding_first(tmp_path):
@@ -236,7 +236,7 @@ def test_prepare_store_auto_migrates_v1_and_checks_binding_first(tmp_path):
     db.close()
 
     store = prepare_store(SETTINGS, ListenerConfig(db_path=path, max_alert_outbox=50))
-    assert store.get_meta("schema_version") == "2"
+    assert store.get_meta("schema_version") == str(SCHEMA_VERSION)
     assert store.max_alert_outbox == 50
     store.close()
 
@@ -663,4 +663,4 @@ def test_cli_migrate_checks_account_binding_even_when_oanda_env_unset(
     with pytest.raises(SystemExit) as ok:
         cli.main(["migrate"])
     assert ok.value.code == 0
-    assert "from schema 1 to schema 2" in capsys.readouterr().out
+    assert f"from schema 1 to schema {SCHEMA_VERSION}" in capsys.readouterr().out

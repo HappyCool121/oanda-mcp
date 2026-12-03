@@ -17,6 +17,7 @@ TOOLS = {
     "get_account",
     "get_orders",
     "get_positions",
+    "get_risk_snapshot",
     "get_daily_summary",
     "prepare_order",
     "place_order",
@@ -26,6 +27,7 @@ TOOLS = {
     "close_position",
     "get_transactions",
     "get_trade_history",
+    "get_action_journal",
     "subscribe_events",
     "list_event_subscriptions",
     "unsubscribe_events",
@@ -49,20 +51,43 @@ async def test_real_stdio_starts_and_lists_all_tools():
                 by_name = {tool.name: tool for tool in tools}
                 assert by_name["prepare_order"].annotations.readOnlyHint is True
                 assert by_name["get_daily_summary"].annotations.readOnlyHint is True
+                assert by_name["get_risk_snapshot"].annotations.readOnlyHint is True
+                assert by_name["get_action_journal"].annotations.readOnlyHint is True
                 assert by_name["place_order"].annotations.destructiveHint is True
                 assert "confirmation_token" in by_name["place_order"].inputSchema["required"]
                 prep_schema = by_name["prepare_order"].inputSchema
                 assert prep_schema["required"] == ["intent"]
-                for field in ("reference_price", "max_drift_pips", "approval_item_id"):
+                for field in (
+                    "reference_price",
+                    "max_drift_pips",
+                    "approval_item_id",
+                    "strategy",
+                    "bot",
+                ):
                     assert field in prep_schema["properties"]
+                mod_pos_schema = by_name["modify_position"].inputSchema
+                for field in (
+                    "trailing_stop_pips",
+                    "remove_trailing_stop",
+                    "reason",
+                    "bot",
+                    "prepare_only",
+                    "confirmation_token",
+                ):
+                    assert field in mod_pos_schema["properties"]
                 hist_schema = by_name["get_trade_history"].inputSchema
-                for field in ("start", "end"):
+                for field in ("start", "end", "bot", "strategy"):
                     assert field in hist_schema["properties"]
                 hist_desc = by_name["get_trade_history"].description
                 assert "closeTime" in hist_desc and "truncated" in hist_desc
+                sum_schema = by_name["get_daily_summary"].inputSchema
+                for field in ("bot", "strategy"):
+                    assert field in sum_schema["properties"]
                 sub_desc = by_name["subscribe_events"].description
                 assert "MARGIN_CALL_ENTER/EXTEND/EXIT" in sub_desc
                 assert "MARKET_ORDER_MARGIN_CLOSEOUT" in sub_desc
+                assert "exit_changed" in sub_desc
+                assert "unprotected_trade" in sub_desc
                 missing = await session.call_tool("place_order", {})
                 assert missing.isError is True
                 bad = await session.call_tool("place_order", {"confirmation_token": "fake"})

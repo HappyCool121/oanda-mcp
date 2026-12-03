@@ -1,6 +1,6 @@
-# Deploying OANDA MCP & `oanda-listener` (v2)
+# Deploying OANDA MCP & `oanda-listener` (v3)
 
-How to install the MCP server and the real-time listener from a pinned commit, upgrade safely from v1 to v2 (with SQLite backup, schema migration, and rollback), configure shared guardrails across Orca bots, and operate `skip-gap` and monitoring.
+How to install the MCP server and the real-time listener from a pinned commit, upgrade safely from v1/v2 to v3 (with SQLite backup, schema migration, and rollback), configure shared guardrails and per-bot autonomy across Orca bots, and operate `skip-gap` and monitoring.
 
 ## Fresh go-live steps
 
@@ -39,11 +39,11 @@ tail -f ~/Library/Logs/oanda-listener/listener.err.log
 #    --precheck "$HOME/.local/share/oanda-mcp/bin/check-stale"   every 15 minutes.
 ```
 
-The first start creates the SQLite database at schema version 2, binds it to the practice account, records the current OANDA transaction ID, and replays no history. It seeds the default subscription from `OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT` (only the listener's startup seeds; status checks and MCP tools never do).
+The first start creates the SQLite database at schema version 3, binds it to the practice account, records the current OANDA transaction ID, reconciles any unprotected open trades once per trade, and replays no history. It seeds the default subscription from `OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT` (only the listener's startup seeds; status checks and MCP tools never do).
 
-## Upgrading v1 → v2 (backup, migration & rollback runbook)
+## Upgrading v1/v2 → v3 (backup, migration & rollback runbook)
 
-Schema v2 adds `outbox.priority`, `outbox.kind`, the `outbox_recipient_priority` index, and `alerts.delayed`. Read-only tools (`status`, `check-stale`, and MCP tools) **refuse** to open a schema v1 database until migration runs. Listener startup (`oanda-listener run`) and `oanda-listener migrate` both migrate schema v1 → v2 atomically in a single `BEGIN IMMEDIATE` transaction (idempotent).
+Schema v3 adds the `unprotected_alerts` table (for once-per-trade deduplication of `unprotected_trade` alerts across restarts) on top of schema v2 (`outbox.priority`, `outbox.kind`, `outbox_recipient_priority`, `alerts.delayed`). Because `unprotected_alerts` is listener-only, non-migrating tools (`status`, `check-stale`, and MCP listener tools) remain compatible with schema v2 databases before listener restart (without mutating them), while still refusing schema v1 until migration runs. Listener startup (`oanda-listener run`) and `oanda-listener migrate` both migrate schema v1/v2 → v3 atomically in a single `BEGIN IMMEDIATE` transaction (idempotent).
 
 ### Upgrade steps
 
@@ -53,26 +53,26 @@ OLD_SHA=$(cat ~/.local/share/oanda-mcp/INSTALLED_COMMIT)
 NEW_SHA=$(git rev-parse origin/main)
 
 # 2. Take an online-safe SQLite backup BEFORE installing or restarting.
-#    (Safe even while the v1 listener is running in WAL mode.)
+#    (Safe even while the current listener is running in WAL mode.)
 STAMP=$(date +%Y%m%d%H%M%S)
 sqlite3 ~/.local/share/oanda-mcp/listener.sqlite3 \
-  ".backup $HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak"
-chmod 600 "$HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak"
+  ".backup $HOME/.local/share/oanda-mcp/listener.sqlite3.pre-v3.$STAMP.bak"
+chmod 600 "$HOME/.local/share/oanda-mcp/listener.sqlite3.pre-v3.$STAMP.bak"
 
 # 3. Validate and atomically install the new pinned commit.
 OANDA_MCP_INSTALL_DRY_RUN=1 sh deploy/install.sh "$NEW_SHA"
 sh deploy/install.sh "$NEW_SHA"
 
-# 4. Restart the LaunchAgent (migrates schema v1 -> v2 atomically on startup).
+# 4. Restart the LaunchAgent (migrates schema v1/v2 -> v3 atomically on startup).
 #    Alternatively run `oanda-listener migrate` explicitly while stopped.
 launchctl kickstart -k "gui/$(id -u)/com.orca.oanda-listener"
 sleep 4
 
-# 5. Verify release SHA, service state, schema v2, health, and launchers.
+# 5. Verify release SHA, service state, schema v3, health, and launchers.
 cat ~/.local/share/oanda-mcp/INSTALLED_COMMIT
 launchctl print "gui/$(id -u)/com.orca.oanda-listener" | grep -E 'state|pid|last exit'
 sqlite3 ~/.local/share/oanda-mcp/listener.sqlite3 \
-  "SELECT value FROM meta WHERE key='schema_version'"    # expect: 2
+  "SELECT value FROM meta WHERE key='schema_version'"    # expect: 3
 ~/.local/share/oanda-mcp/current/venv/bin/oanda-listener status
 ~/.local/share/oanda-mcp/bin/check-stale || true         # expect: "ok (...)" with exit 1
 ~/.local/share/oanda-mcp/bin/skip-gap --help
@@ -82,24 +82,24 @@ sqlite3 ~/.local/share/oanda-mcp/listener.sqlite3 \
 
 ### Rollback steps
 
-- **Between two v2 releases (both use schema 2):**
+- **Between two v3 releases (both use schema 3):**
   ```sh
-  sh deploy/install.sh "$PREV_V2_SHA"
+  sh deploy/install.sh "$PREV_V3_SHA"
   launchctl kickstart -k "gui/$(id -u)/com.orca.oanda-listener"
   ```
-- **From v2 back to a v1 release (v1 requires schema 1):**
+- **From v3 back to a v2 or v1 release (v2 requires schema 2; v1 requires schema 1):**
   ```sh
   # Stop the listener first so no writer holds the DB or WAL files.
   launchctl bootout "gui/$(id -u)/com.orca.oanda-listener"
 
-  # Restore the pre-upgrade v1 backup and clear any v2 WAL/SHM sidecars.
+  # Restore the pre-upgrade backup and clear any v3 WAL/SHM sidecars.
   rm -f ~/.local/share/oanda-mcp/listener.sqlite3-wal \
         ~/.local/share/oanda-mcp/listener.sqlite3-shm
-  cp -p "$HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak" \
+  cp -p "$HOME/.local/share/oanda-mcp/listener.sqlite3.pre-v3.$STAMP.bak" \
         ~/.local/share/oanda-mcp/listener.sqlite3
   chmod 600 ~/.local/share/oanda-mcp/listener.sqlite3
 
-  # Re-pin the previous v1 commit and start the LaunchAgent again.
+  # Re-pin the previous commit and start the LaunchAgent again.
   sh deploy/install.sh "$OLD_SHA"
   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.orca.oanda-listener.plist
   ```
@@ -130,6 +130,10 @@ DAILY_LOSS_RESET_HOUR=17
 DAILY_LOSS_MODE=realized_plus_unrealized_drawdown
 DAILY_LOSS_INCLUDE_PROSPECTIVE=0
 
+# Total open-risk cap across open trades + pending entries + new order (unset = disabled)
+MAX_TOTAL_OPEN_RISK=
+MAX_TOTAL_OPEN_RISK_PCT_NAV=
+
 # Per-trade & one-tap approval limits
 MAX_RISK_PER_TRADE=100
 APPROVAL_MAX_DRIFT_PIPS=25
@@ -137,11 +141,21 @@ EOF
 chmod 600 ~/.config/oanda-mcp/guardrails.env
 ```
 
+See `deploy/guardrails.env.example` for a complete commented template.
+
+### Universal multi-bot identity & autonomy
+
+Every Orca bot (per-bot launcher or shared launcher) shares `launch-mcp` with zero hardcoded bot names in runtime code:
+
+- **Per-bot launcher:** export `OANDA_BOT_NAME=<bot>` (wins over any tool `bot` argument) and optionally `OANDA_AUTONOMY=protective` (only for bots explicitly approved by the owner to run protective actions autonomously).
+- **Shared launcher (`launch-shared`):** leave `OANDA_BOT_NAME` unset and `OANDA_AUTONOMY=off`; each bot passes its name via the `bot` argument on orders and actions.
+- **Action journal:** `launch-mcp` exports `OANDA_ACTION_JOURNAL_PATH="$home_dir/action-journal.jsonl"` (`0600`), recording every autonomous action across all opted-in bots and queryable read-only via `get_action_journal`.
+
 Security invariants enforced by `launch-mcp`:
 
 - `practice.env` is sourced first, then `guardrails.env`.
 - `OANDA_ENV=practice` and `unset OANDA_ALLOW_LIVE` are always applied **after** sourcing `guardrails.env`.
-- **Monotonic kill switch:** setting `OANDA_TRADING_DISABLED=1` inside `guardrails.env` immediately disables writes for all bots (on their next restart), whereas setting `OANDA_TRADING_DISABLED=0` inside `guardrails.env` can **never** enable writes for a read-only launcher that called `launch-mcp` without `OANDA_TRADING_DISABLED=0`.
+- **Monotonic kill switches:** setting `OANDA_TRADING_DISABLED=1` or `OANDA_AUTONOMY=off` inside `guardrails.env` immediately restricts all bots (on their next restart), whereas `guardrails.env` can **never** enable writes (`1` → `0`) or escalate autonomy (`off` → `protective`) for a launcher that did not opt in.
 - Restart open MCP / bot sessions after modifying `guardrails.env` (settings are loaded at process startup).
 
 ## Operating `skip-gap` (`~/.local/share/oanda-mcp/bin/skip-gap`)
@@ -170,7 +184,7 @@ Behavior and safety rails:
 
 ## Design notes
 
-- **Schema v2 & atomic migration.** New databases are created at schema version 2 with their environment and hashed account binding in one write transaction. Existing schema 1 databases migrate atomically to v2 via `oanda-listener migrate` or on listener startup. Unknown schema versions and mismatched account bindings are refused. Readers (`status`, `check-stale`) never create or migrate a database.
+- **Schema v3 & atomic migration.** New databases are created at schema version 3 with their environment and hashed account binding in one write transaction. Existing schema 1 and 2 databases migrate atomically to v3 via `oanda-listener migrate` or on listener startup. Because v3 only adds the listener-only `unprotected_alerts` table, non-migrating tools (`status`, `check-stale`, and MCP listener tools) remain compatible with schema 2 databases without mutating them, while schema 1, unknown schema versions, and mismatched account bindings are refused. Readers (`status`, `check-stale`) never create or migrate a database.
 - **One owner.** A processor task alone touches the grouper and checkpoint, processing transaction IDs strictly in order. A reader task reads the stream, runs the 15s heartbeat watchdog, records OANDA's heartbeat time, and stages rows in a bounded queue (2,000 rows). Staging overflow reconnects and resumes from the durable checkpoint.
 - **Checkpoint.** `last_transaction_id` moves only in the SQLite transaction that records everything at or below it. A group stays in the grouper, holding the checkpoint below it, until its commit succeeds.
 - **Replay & gaps.** Bounded `idrange` pages (500 IDs) run up to a watermark fixed for the pass, flushing ready groups between pages. HTTP 416 halves the page down to a single ID before per-ID lookup. Any confirmed missing ID opens a held gap, alerts every subscriber at Priority 0, and retries every 60s until recovered or explicitly skipped via `skip-gap`.
