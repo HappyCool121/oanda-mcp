@@ -1,9 +1,11 @@
 """SQLite state shared by the listener and the MCP server (WAL, short transactions).
 
 A database is created once, with its schema version and its OANDA environment+account
-binding, in one write transaction. Schema v1 databases can be migrated atomically to v2
-explicitly via `oanda-listener migrate` or on listener startup (`prepare_store`). Any
-unversioned or unknown schema version is refused with a clear error.
+binding, in one write transaction. Schema v1 and v2 databases migrate atomically to v3
+explicitly via `oanda-listener migrate` or on listener startup (`prepare_store`). Because
+schema v3 only adds the listener-only `unprotected_alerts` table, non-migrating opens
+(`status`, `check-stale`, and MCP listener tools) also accept schema v2 databases without
+mutating them, while still refusing schema v1 and any unversioned or unknown schema.
 
 Invariants the listener relies on:
 - `last_transaction_id` (the checkpoint) only moves forward, and only in the same SQLite
@@ -295,8 +297,9 @@ class Store:
         when this call creates it. create=True creates a missing database (schema,
         version and binding in one transaction); without it a missing database is an
         error, so status checks never create or seed anything.
-        migrate=True atomically migrates a schema v1 database to v2 (used by listener
-        startup and `oanda-listener migrate`; never by read-only `status`/`check-stale`).
+        migrate=True atomically migrates a schema v1 or v2 database to v3 (used by listener
+        startup and `oanda-listener migrate`; never by read-only `status`/`check-stale` or
+        MCP tools). Non-migrating opens accept schema v2 and v3 while still refusing v1.
         """
         path = canonical(path)
         self.path = path
@@ -335,12 +338,12 @@ class Store:
         if "meta" in tables:
             row = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             version = row["value"] if row else None
-        if version in {"1", "2"}:
+        if version == "1":
             raise StoreError(
-                f"{path} has listener schema {version}; this code needs schema {SCHEMA_VERSION}. "
+                f"{path} has listener schema 1; this code needs schema {SCHEMA_VERSION}. "
                 "Run `oanda-listener migrate` or restart the listener to migrate."
             )
-        if version != str(SCHEMA_VERSION):
+        if version not in {"2", str(SCHEMA_VERSION)}:
             raise StoreError(
                 f"{path} has listener schema {version or 'unknown'}; this code needs "
                 f"schema {SCHEMA_VERSION}. Move the old file aside and restart."
@@ -385,10 +388,13 @@ class Store:
                     "account. Use another OANDA_LISTENER_DB."
                 )
             if not migrate:
+                if version == "2":
+                    # Schema v3 only adds listener-only unprotected_alerts; non-migrating
+                    # callers (MCP tools, status, check-stale) can safely read/write v2.
+                    return
                 raise StoreError(
-                    f"{path} has listener schema {version}; this code needs schema "
-                    f"{SCHEMA_VERSION}. Run `oanda-listener migrate` or restart the listener "
-                    "to migrate."
+                    f"{path} has listener schema 1; this code needs schema {SCHEMA_VERSION}. "
+                    "Run `oanda-listener migrate` or restart the listener to migrate."
                 )
             if version == "1":
                 _migrate_v1_to_v2(db, tables)
@@ -878,10 +884,22 @@ class Store:
         self.db.execute("DELETE FROM incidents WHERE condition = ?", (condition,))
 
     # unprotected trade alerts (once per trade, persisted across restarts) ---------------
+    @staticmethod
+    def _require_unprotected_alerts_table(db: sqlite3.Connection):
+        row = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unprotected_alerts'"
+        ).fetchone()
+        if row is None:
+            raise StoreError(
+                f"unprotected_alerts table requires listener schema {SCHEMA_VERSION}; "
+                "run `oanda-listener migrate` or restart the listener to migrate."
+            )
+
     def claim_unprotected_trade(self, trade_id: str, instrument: str | None = None) -> bool:
         """Record that `trade_id` was alerted as unprotected. True only on first claim."""
         tid = str(trade_id)
         with self.transaction() as db:
+            self._require_unprotected_alerts_table(db)
             changed = db.execute(
                 "INSERT OR IGNORE INTO unprotected_alerts (trade_id, instrument, alerted_at) "
                 "VALUES (?, ?, ?)",
@@ -900,6 +918,7 @@ class Store:
         """Atomically claim `trade_id` and enqueue its alert once per trade."""
         tid = str(trade_id)
         with self.transaction() as db:
+            self._require_unprotected_alerts_table(db)
             changed = db.execute(
                 "INSERT OR IGNORE INTO unprotected_alerts (trade_id, instrument, alerted_at) "
                 "VALUES (?, ?, ?)",

@@ -743,16 +743,17 @@ def _exit_changes_header(changes: list[ExitChange]) -> str:
     if len(changes) == 1:
         return format_exit_change_line(changes[0])
     n_trades = len({c.trade_id for c in changes if c.trade_id}) or len(changes)
+    unit = "trade" if n_trades == 1 else "trades"
     if all(
         c.action == "moved" and c.exit_type in {"STOP_LOSS_ORDER", "GUARANTEED_STOP_LOSS_ORDER"}
         for c in changes
     ):
-        return f"Stop-losses moved on {n_trades} trades"
+        return f"Stop-losses moved on {n_trades} {unit}"
     if all(c.action == "moved" and c.exit_type == "TAKE_PROFIT_ORDER" for c in changes):
-        return f"Take-profits moved on {n_trades} trades"
+        return f"Take-profits moved on {n_trades} {unit}"
     if all(c.exit_type == "TRAILING_STOP_LOSS_ORDER" for c in changes):
-        return f"Trailing stops updated on {n_trades} trades"
-    return f"Exit changes on {n_trades} trades"
+        return f"Trailing stops updated on {n_trades} {unit}"
+    return f"Exit changes on {n_trades} {unit}"
 
 
 def subject_for(group: Group, currency: str | None) -> str:

@@ -72,7 +72,7 @@ def open_store():
 
 
 def command_migrate(args):
-    """Atomically migrate a schema v1 listener database to schema v2 (idempotent)."""
+    """Atomically migrate a schema v1 or v2 listener database to schema v3 (idempotent)."""
     from .config import db_path_from_env
     from .store import StoreError, migrate_database
 

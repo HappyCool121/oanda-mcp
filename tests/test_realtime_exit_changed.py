@@ -408,3 +408,34 @@ async def test_unknown_preexisting_stop_loss_cancel_replace_resolves_via_rest(tm
     finally:
         await rest.close()
         store.close()
+
+
+def test_single_trade_multiple_exit_changes_uses_singular_trade_noun():
+    """P3-2: Two exit changes on the same single trade must say '1 trade', not '1 trades'."""
+    clock = FakeClock()
+    orders = OrderBook()
+    orders.learn(fill(1, reason="MARKET_ORDER", trade="27", instrument="XAG_USD", opened=True))
+    orders.learn(
+        _exit_tx(10, "STOP_LOSS_ORDER", trade="27", batch=1, price="44.218", reason="ON_FILL")
+    )
+    orders.learn(
+        _exit_tx(11, "TAKE_PROFIT_ORDER", trade="27", batch=1, price="46.000", reason="ON_FILL")
+    )
+    grouper = Grouper(window=2.0, clock=clock, exit_change_window=3.0)
+    grouper.add(classify(_replace_cancel(20, 10, replaced_by=21, batch=20), orders))
+    grouper.add(
+        classify(
+            _exit_tx(21, "STOP_LOSS_ORDER", trade="27", batch=20, price="44.944", replaces=10),
+            orders,
+        )
+    )
+    grouper.add(classify(_replace_cancel(22, 11, replaced_by=23, batch=22), orders))
+    grouper.add(
+        classify(
+            _exit_tx(23, "TAKE_PROFIT_ORDER", trade="27", batch=22, price="47.000", replaces=11),
+            orders,
+        )
+    )
+    clock.advance(3.0)
+    (group,) = grouper.due()
+    assert subject_for(group, "SGD") == "Exit changes on 1 trade"

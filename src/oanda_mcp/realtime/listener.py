@@ -817,7 +817,7 @@ async def ticker(interval, action, stop: asyncio.Event, sleep=asyncio.sleep):
 
 
 def prepare_store(settings, config: ListenerConfig) -> Store:
-    """The listener's startup: create, open, or migrate (v1 -> v2) the database bound to
+    """The listener's startup: create, open, or migrate (v1/v2 -> v3) the database bound to
     this environment and account, persist running capacities (refused if subscriptions
     exceed max_outbox), and seed the configured default subscription."""
     store = Store(

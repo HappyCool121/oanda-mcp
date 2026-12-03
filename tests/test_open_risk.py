@@ -352,6 +352,96 @@ def test_schema_v2_to_v3_migration_is_atomic_and_idempotent(tmp_path):
     store.close()
 
 
+async def test_unmigrated_v2_db_supports_readonly_mcp_tools_and_cli_status(
+    tmp_path, monkeypatch, capsys
+):
+    """P1-2: Before listener restart/migration, read-only MCP listener tools and
+    `oanda-listener status` must work cleanly against an unmigrated schema v2 DB
+    without mutating its schema version."""
+    from oanda_mcp.realtime import cli
+    from oanda_mcp.realtime.store import BindingMismatch, StoreError
+
+    path = tmp_path / "unmigrated_v2.sqlite3"
+    db = sqlite3.connect(path)
+    for stmt in [
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)",
+        "CREATE TABLE sent (transaction_id INTEGER PRIMARY KEY, sent_at TEXT NOT NULL)",
+        """CREATE TABLE subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bot TEXT NOT NULL, chat_id TEXT,
+            event_kinds TEXT, instruments TEXT, created_at TEXT NOT NULL)""",
+        """CREATE TABLE outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bot TEXT NOT NULL, chat_id TEXT,
+            event_id TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+            created_at TEXT NOT NULL, created_ms INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL DEFAULT 0,
+            ambiguous INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+            priority INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'tx')""",
+        """CREATE TABLE alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, instrument TEXT NOT NULL,
+            direction TEXT NOT NULL, price TEXT NOT NULL, note TEXT, expires_at TEXT,
+            expires_ms INTEGER, bot TEXT, chat_id TEXT, status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL, closed_at TEXT, trigger_bid TEXT, trigger_ask TEXT,
+            trigger_time TEXT, delayed INTEGER NOT NULL DEFAULT 0)""",
+        """CREATE TABLE gaps (
+            from_id INTEGER PRIMARY KEY, to_id INTEGER NOT NULL, reason TEXT NOT NULL,
+            opened_ms INTEGER NOT NULL, skip_authorized_ms INTEGER, closed_ms INTEGER,
+            resolution TEXT)""",
+        "CREATE TABLE incidents (condition TEXT PRIMARY KEY, outage_key TEXT NOT NULL)",
+    ]:
+        db.execute(stmt)
+    db.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '2')")
+    db.execute("INSERT INTO meta (key, value) VALUES ('binding', ?)", (binding_for(*BINDING),))
+    db.execute("INSERT INTO meta (key, value) VALUES ('last_transaction_id', '88')")
+    db.execute(
+        "INSERT INTO subscriptions (bot, chat_id, created_at) VALUES ('anda', 'c1', '2026-01-01Z')"
+    )
+    db.execute(
+        "INSERT INTO alerts (instrument, direction, price, created_at) "
+        "VALUES ('EUR_USD', 'above', '1.1200', '2026-01-01T10:00:00Z')"
+    )
+    db.commit()
+    db.close()
+
+    # Wrong binding is still rejected on v2.
+    with pytest.raises(BindingMismatch):
+        Store(path, binding=("practice", "wrong-account"))
+
+    # CLI `oanda-listener status` succeeds with exit 0 on unmigrated v2 DB.
+    monkeypatch.setenv("OANDA_LISTENER_DB", str(path))
+    with pytest.raises(SystemExit) as status_exit:
+        cli.main(["status"])
+    assert status_exit.value.code == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["last_transaction_id"] == "88"
+    assert status_out["active_alerts"] == 1
+    assert status_out["subscriptions"] == 1
+
+    # FastMCP tools list_price_alerts, list_event_subscriptions, and listener_status all succeed.
+    settings = Settings(api_token="fake-test-token", account_id="test-account")
+    app = create_server(settings, store_path=path)
+    try:
+        alerts = json.loads((await app.call_tool("list_price_alerts", {}))[0].text)
+        assert len(alerts["alerts"]) == 1 and alerts["alerts"][0]["instrument"] == "EUR_USD"
+
+        subs = json.loads((await app.call_tool("list_event_subscriptions", {}))[0].text)
+        assert len(subs["subscriptions"]) == 1 and subs["subscriptions"][0]["bot"] == "anda"
+
+        health = json.loads((await app.call_tool("listener_status", {}))[0].text)
+        assert health["last_transaction_id"] == "88"
+    finally:
+        async with app.settings.lifespan(app):
+            pass
+
+    # Verify v2 DB was NOT mutated by read-only tools, and unprotected_alerts guards cleanly.
+    store = Store(path, binding=BINDING)
+    try:
+        assert store.get_meta("schema_version") == "2"
+        with pytest.raises(StoreError, match="unprotected_alerts"):
+            store.claim_unprotected_trade("501", "EUR_USD")
+    finally:
+        store.close()
+
+
 # ------------------------------------------------------------------ Listener unprotected_trade
 
 

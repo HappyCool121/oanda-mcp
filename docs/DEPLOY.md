@@ -43,7 +43,7 @@ The first start creates the SQLite database at schema version 3, binds it to the
 
 ## Upgrading v1/v2 → v3 (backup, migration & rollback runbook)
 
-Schema v3 adds the `unprotected_alerts` table (for once-per-trade deduplication of `unprotected_trade` alerts across restarts) on top of schema v2 (`outbox.priority`, `outbox.kind`, `outbox_recipient_priority`, `alerts.delayed`). Read-only tools (`status`, `check-stale`, and MCP tools) **refuse** to open a schema v1 or v2 database until migration runs. Listener startup (`oanda-listener run`) and `oanda-listener migrate` both migrate schema v1/v2 → v3 atomically in a single `BEGIN IMMEDIATE` transaction (idempotent).
+Schema v3 adds the `unprotected_alerts` table (for once-per-trade deduplication of `unprotected_trade` alerts across restarts) on top of schema v2 (`outbox.priority`, `outbox.kind`, `outbox_recipient_priority`, `alerts.delayed`). Because `unprotected_alerts` is listener-only, non-migrating tools (`status`, `check-stale`, and MCP listener tools) remain compatible with schema v2 databases before listener restart (without mutating them), while still refusing schema v1 until migration runs. Listener startup (`oanda-listener run`) and `oanda-listener migrate` both migrate schema v1/v2 → v3 atomically in a single `BEGIN IMMEDIATE` transaction (idempotent).
 
 ### Upgrade steps
 
@@ -53,11 +53,11 @@ OLD_SHA=$(cat ~/.local/share/oanda-mcp/INSTALLED_COMMIT)
 NEW_SHA=$(git rev-parse origin/main)
 
 # 2. Take an online-safe SQLite backup BEFORE installing or restarting.
-#    (Safe even while the v1 listener is running in WAL mode.)
+#    (Safe even while the current listener is running in WAL mode.)
 STAMP=$(date +%Y%m%d%H%M%S)
 sqlite3 ~/.local/share/oanda-mcp/listener.sqlite3 \
-  ".backup $HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak"
-chmod 600 "$HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak"
+  ".backup $HOME/.local/share/oanda-mcp/listener.sqlite3.pre-v3.$STAMP.bak"
+chmod 600 "$HOME/.local/share/oanda-mcp/listener.sqlite3.pre-v3.$STAMP.bak"
 
 # 3. Validate and atomically install the new pinned commit.
 OANDA_MCP_INSTALL_DRY_RUN=1 sh deploy/install.sh "$NEW_SHA"
@@ -82,24 +82,24 @@ sqlite3 ~/.local/share/oanda-mcp/listener.sqlite3 \
 
 ### Rollback steps
 
-- **Between two v2 releases (both use schema 2):**
+- **Between two v3 releases (both use schema 3):**
   ```sh
-  sh deploy/install.sh "$PREV_V2_SHA"
+  sh deploy/install.sh "$PREV_V3_SHA"
   launchctl kickstart -k "gui/$(id -u)/com.orca.oanda-listener"
   ```
-- **From v2 back to a v1 release (v1 requires schema 1):**
+- **From v3 back to a v2 or v1 release (v2 requires schema 2; v1 requires schema 1):**
   ```sh
   # Stop the listener first so no writer holds the DB or WAL files.
   launchctl bootout "gui/$(id -u)/com.orca.oanda-listener"
 
-  # Restore the pre-upgrade v1 backup and clear any v2 WAL/SHM sidecars.
+  # Restore the pre-upgrade backup and clear any v3 WAL/SHM sidecars.
   rm -f ~/.local/share/oanda-mcp/listener.sqlite3-wal \
         ~/.local/share/oanda-mcp/listener.sqlite3-shm
-  cp -p "$HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak" \
+  cp -p "$HOME/.local/share/oanda-mcp/listener.sqlite3.pre-v3.$STAMP.bak" \
         ~/.local/share/oanda-mcp/listener.sqlite3
   chmod 600 ~/.local/share/oanda-mcp/listener.sqlite3
 
-  # Re-pin the previous v1 commit and start the LaunchAgent again.
+  # Re-pin the previous commit and start the LaunchAgent again.
   sh deploy/install.sh "$OLD_SHA"
   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.orca.oanda-listener.plist
   ```
@@ -184,7 +184,7 @@ Behavior and safety rails:
 
 ## Design notes
 
-- **Schema v2 & atomic migration.** New databases are created at schema version 2 with their environment and hashed account binding in one write transaction. Existing schema 1 databases migrate atomically to v2 via `oanda-listener migrate` or on listener startup. Unknown schema versions and mismatched account bindings are refused. Readers (`status`, `check-stale`) never create or migrate a database.
+- **Schema v3 & atomic migration.** New databases are created at schema version 3 with their environment and hashed account binding in one write transaction. Existing schema 1 and 2 databases migrate atomically to v3 via `oanda-listener migrate` or on listener startup. Because v3 only adds the listener-only `unprotected_alerts` table, non-migrating tools (`status`, `check-stale`, and MCP listener tools) remain compatible with schema 2 databases without mutating them, while schema 1, unknown schema versions, and mismatched account bindings are refused. Readers (`status`, `check-stale`) never create or migrate a database.
 - **One owner.** A processor task alone touches the grouper and checkpoint, processing transaction IDs strictly in order. A reader task reads the stream, runs the 15s heartbeat watchdog, records OANDA's heartbeat time, and stages rows in a bounded queue (2,000 rows). Staging overflow reconnects and resumes from the durable checkpoint.
 - **Checkpoint.** `last_transaction_id` moves only in the SQLite transaction that records everything at or below it. A group stays in the grouper, holding the checkpoint below it, until its commit succeeds.
 - **Replay & gaps.** Bounded `idrange` pages (500 IDs) run up to a watermark fixed for the pass, flushing ready groups between pages. HTTP 416 halves the page down to a single ID before per-ID lookup. Any confirmed missing ID opens a held gap, alerts every subscriber at Priority 0, and retries every 60s until recovered or explicitly skipped via `skip-gap`.
