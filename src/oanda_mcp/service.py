@@ -1,8 +1,20 @@
 """Read tools and explicit order/position maintenance actions."""
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from .autonomy import (
+    ActionJournal,
+    ClassificationResult,
+    MutationTokenStore,
+    action_journal_path_from_env,
+    classify_cancel_orders,
+    classify_close_position,
+    classify_modify_position,
+    resolve_bot_name,
+    validate_reason,
+)
 from .client import BrokerError, OANDAClient, transaction_id
 from .instruments import Instruments
 from .models import Absolute, CandleQuery, OrderIntent, UnitsSize
@@ -65,6 +77,99 @@ class TradingService:
         self.client = client
         self.instruments = Instruments(client)
         self.orders = Orders(client, self.instruments)
+        self.mutation_tokens = MutationTokenStore(client.settings.confirmation_ttl_seconds)
+        self.journal = ActionJournal(action_journal_path_from_env(client.settings))
+
+    @staticmethod
+    def _mutation_fingerprint(tool: str, data: dict) -> str:
+        return json.dumps({"tool": tool, "data": data}, sort_keys=True, separators=(",", ":"))
+
+    def _gate_mutation(
+        self,
+        *,
+        tool: str,
+        fingerprint: str,
+        classification: ClassificationResult,
+        reason: str | None,
+        bot: str | None,
+        prepare_only: bool,
+        confirmation_token: str | None,
+        autonomous: bool,
+    ) -> tuple[dict | None, bool, str | None, str]:
+        """Enforce OANDA_AUTONOMY gate before executing a mutation.
+
+        Returns (prepare_response_or_None, is_autonomous, validated_reason, resolved_bot).
+        """
+        settings = self.client.settings
+        now = self.orders.clock()
+        resolved_bot = resolve_bot_name(settings, bot)
+
+        if prepare_only:
+            token, expiry = self.mutation_tokens.issue(tool, fingerprint, now)
+            return (
+                {
+                    "status": "awaiting confirmation",
+                    "tool": tool,
+                    "classification": classification.classification,
+                    "classification_details": list(classification.reasons),
+                    "before": classification.before,
+                    "after": classification.after,
+                    "confirmation_token": token,
+                    "expires_at": format_rfc3339(expiry),
+                    "confirmation_required": (
+                        "Show the before/after details and obtain explicit owner approval before "
+                        f"re-calling {tool} with confirmation_token."
+                    ),
+                },
+                False,
+                None,
+                resolved_bot,
+            )
+
+        if confirmation_token is not None:
+            self.mutation_tokens.consume(confirmation_token, tool, fingerprint, now)
+            return None, False, None, resolved_bot
+
+        if settings.autonomy == "off":
+            if autonomous:
+                raise SafetyError(
+                    "Autonomous execution is disabled (OANDA_AUTONOMY=off); "
+                    "obtain explicit owner approval first"
+                )
+            return None, False, None, resolved_bot
+
+        # OANDA_AUTONOMY == "protective"
+        if classification.classification != "protective":
+            detail = "; ".join(classification.reasons) or "could not prove protective effect"
+            raise SafetyError(
+                f"Action classified as {classification.classification} ({detail}); "
+                "requires owner approval. Call with prepare_only=true to generate a "
+                "confirmation_token, obtain explicit owner approval, then re-call with "
+                "confirmation_token."
+            )
+        clean_reason = validate_reason(reason)
+        return None, True, clean_reason, resolved_bot
+
+    async def get_action_journal(
+        self,
+        limit: int = 50,
+        bot: str | None = None,
+        instrument: str | None = None,
+        tool: str | None = None,
+        start: str | datetime | None = None,
+        end: str | datetime | None = None,
+    ) -> dict:
+        canonical_instrument = None
+        if instrument is not None:
+            canonical_instrument = (await self.instruments.resolve(instrument))[0].name
+        return self.journal.read(
+            limit=limit,
+            bot=bot,
+            instrument=canonical_instrument,
+            tool=tool,
+            start=start,
+            end=end,
+        )
 
     async def get_price(self, instrument=None):
         spec, note = await self.instruments.resolve(instrument)
@@ -297,8 +402,13 @@ class TradingService:
         take_profit=None,
         stop_loss=None,
         expires_at: datetime | None = None,
+        *,
+        prepare_only: bool = False,
+        confirmation_token: str | None = None,
+        autonomous: bool = False,
     ):
-        mutation_allowed(self.client.settings)
+        if not prepare_only:
+            mutation_allowed(self.client.settings)
         broker_id(order_id)
         if all(v is None for v in (entry_price, take_profit, stop_loss, expires_at)):
             raise SafetyError("Specify at least one amendment")
@@ -354,6 +464,54 @@ class TradingService:
             require_valid_expiry(
                 {**original, "timeInForce": pending_time_in_force(original)}, self.orders.clock()
             )
+            classification = ClassificationResult(
+                classification="risk_increasing",
+                reasons=("amending a pending entry order requires owner approval",),
+                before=[
+                    {
+                        "order_id": order_id,
+                        "entry": original["price"],
+                        "stop_loss": old_stop,
+                        "take_profit": old_take,
+                    }
+                ],
+                after=[
+                    {
+                        "order_id": order_id,
+                        "entry": str(preview["entry"]),
+                        "stop_loss": str(preview["stop_loss"]),
+                        "take_profit": (
+                            str(preview["take_profit"])
+                            if preview["take_profit"] is not None
+                            else None
+                        ),
+                    }
+                ],
+            )
+            fp = self._mutation_fingerprint(
+                "modify_order",
+                {
+                    "order_id": order_id,
+                    "entry": str(preview["entry"]),
+                    "stop_loss": str(preview["stop_loss"]),
+                    "take_profit": (
+                        str(preview["take_profit"]) if preview["take_profit"] is not None else None
+                    ),
+                    "expires_at": order.get("gtdTime"),
+                },
+            )
+            prep, _, _, _ = self._gate_mutation(
+                tool="modify_order",
+                fingerprint=fp,
+                classification=classification,
+                reason=None,
+                bot=None,
+                prepare_only=prepare_only,
+                confirmation_token=confirmation_token,
+                autonomous=autonomous,
+            )
+            if prep is not None:
+                return {**prep, "validated_preview": preview}
             scope = ("entry", order["instrument"])
             async with self.orders.write_guard(scope):
                 raw = await self.client.mutate("PUT", f"/orders/{order_id}", payload)
@@ -366,18 +524,87 @@ class TradingService:
                 "validated_preview": preview,
             }
 
-    async def cancel_order(self, order_id=None, all_orders=False, instrument=None):
-        mutation_allowed(self.client.settings)
+    async def cancel_order(
+        self,
+        order_id=None,
+        all_orders=False,
+        instrument=None,
+        *,
+        reason: str | None = None,
+        bot: str | None = None,
+        prepare_only: bool = False,
+        confirmation_token: str | None = None,
+        autonomous: bool = False,
+    ):
+        if not prepare_only:
+            mutation_allowed(self.client.settings)
         if bool(order_id) == bool(all_orders):
             raise SafetyError("Specify exactly one order_id OR all_orders=true explicitly")
         if instrument is not None and not all_orders:
             raise SafetyError("Instrument filter only applies to all_orders=true")
+        need_live_classify = (
+            self.client.settings.autonomy == "protective"
+            or prepare_only
+            or autonomous
+            or confirmation_token is not None
+        )
+        canonical_instrument = None
+        if instrument is not None:
+            canonical_instrument = (await self.instruments.resolve(instrument))[0].name
+        live_orders_raw: list[dict] = []
         if order_id:
             ids = [broker_id(order_id)]
+            if need_live_classify:
+                live_order = (await self.client.get(f"/orders/{ids[0]}"))["order"]
+                live_orders_raw = [live_order]
+                canonical_instrument = live_order.get("instrument")
         else:
-            ids = [broker_id(o["id"]) for o in (await self.get_orders(instrument))["orders"]]
+            normalized_orders = (await self.get_orders(instrument))["orders"]
+            ids = [broker_id(o["id"]) for o in normalized_orders]
+            if need_live_classify:
+                live_orders_raw = [
+                    {
+                        "id": o["id"],
+                        "type": o["type"],
+                        "state": o.get("state", "PENDING"),
+                        "instrument": o.get("instrument"),
+                        "units": o.get("units"),
+                        "price": o.get("price"),
+                        "tradeID": o.get("trade_id"),
+                    }
+                    for o in normalized_orders
+                ]
         results = []
         async with self.orders.lock:
+            is_autonomous = False
+            validated_reason: str | None = None
+            resolved_bot = resolve_bot_name(self.client.settings, bot)
+            classification = (
+                classify_cancel_orders(live_orders_raw)
+                if need_live_classify
+                else ClassificationResult("unknown", ())
+            )
+            if need_live_classify:
+                fp = self._mutation_fingerprint(
+                    "cancel_order",
+                    {
+                        "ids": sorted(ids),
+                        "all_orders": bool(all_orders),
+                        "instrument": canonical_instrument,
+                    },
+                )
+                prep, is_autonomous, validated_reason, resolved_bot = self._gate_mutation(
+                    tool="cancel_order",
+                    fingerprint=fp,
+                    classification=classification,
+                    reason=reason,
+                    bot=bot,
+                    prepare_only=prepare_only,
+                    confirmation_token=confirmation_token,
+                    autonomous=autonomous,
+                )
+                if prep is not None:
+                    return prep
             # Hold the same lock as write_guard so no other call can add a reservation
             # between checking all selected orders and sending the first cancel.
             for id_ in ids:
@@ -412,11 +639,39 @@ class TradingService:
                         f"Cancel failed/unknown for {id_}; previously processed IDs: "
                         f"{[r['order_id'] for r in results]}; {error}"
                     ) from None
-        return {
-            "cancelled": [result for result in results if result["status"] == "cancelled"],
-            "results": results,
-            "unattempted_order_ids": ids[len(results) :],
-        }
+            response = {
+                "cancelled": [result for result in results if result["status"] == "cancelled"],
+                "results": results,
+                "unattempted_order_ids": ids[len(results) :],
+            }
+            if is_autonomous:
+                tx_ids = [r["transaction_id"] for r in results if r.get("transaction_id")]
+                journal_status = (
+                    "cancelled"
+                    if results and all(r["status"] == "cancelled" for r in results)
+                    else "partial_or_rejected"
+                )
+                entry = self.journal.append(
+                    timestamp=self.orders.clock(),
+                    bot=resolved_bot,
+                    tool="cancel_order",
+                    reason=validated_reason or "",
+                    instrument=canonical_instrument,
+                    target_ids=ids,
+                    classification=classification,
+                    transaction_ids=tx_ids,
+                    status=journal_status,
+                )
+                response["autonomy"] = {
+                    "mode": self.client.settings.autonomy,
+                    "executed_autonomously": True,
+                    "classification": classification.classification,
+                    "classification_details": list(classification.reasons),
+                    "bot": resolved_bot,
+                    "reason": validated_reason,
+                    "journal_entry_id": entry["id"],
+                }
+            return response
 
     async def modify_position(
         self,
@@ -426,8 +681,15 @@ class TradingService:
         side=None,
         trailing_stop_pips=None,
         remove_trailing_stop: bool = False,
+        *,
+        reason: str | None = None,
+        bot: str | None = None,
+        prepare_only: bool = False,
+        confirmation_token: str | None = None,
+        autonomous: bool = False,
     ):
-        mutation_allowed(self.client.settings)
+        if not prepare_only:
+            mutation_allowed(self.client.settings)
         if (
             stop_loss is None
             and take_profit is None
@@ -448,8 +710,18 @@ class TradingService:
                 if trailing_stop_pips is not None
                 else None
             )
-            quote = await price(self.client, spec)
-            require_fresh(quote)
+            rounded_stop_req = (
+                round_price(dec(stop_loss), spec.display_precision)
+                if stop_loss is not None
+                else None
+            )
+            rounded_take_req = (
+                round_price(dec(take_profit), spec.display_precision)
+                if take_profit is not None
+                else None
+            )
+            quote = await price(self.client, spec, self.orders.clock())
+            require_fresh(quote, self.orders.clock(), self.client.settings.stale_data_seconds)
             account = (await self.client.get("/summary"))["account"]
             position = (await self.client.get(f"/positions/{spec.name}"))["position"]
             ids = [
@@ -461,9 +733,12 @@ class TradingService:
             if not ids:
                 raise SafetyError("No open trades for selected position/side")
             # Validate every trade before any write. Subsequent broker failures are not atomic.
-            updates, total_risk = [], Decimal(0)
+            updates, live_trades, total_risk = [], [], Decimal(0)
             for id_ in ids:
                 trade = (await self.client.get(f"/trades/{id_}"))["trade"]
+                if "id" not in trade:
+                    trade = {**trade, "id": id_}
+                live_trades.append(trade)
                 if trade.get("state") != "OPEN" or trade["instrument"] != spec.name:
                     raise SafetyError("Position changed; refetch before modifying")
                 units = dec(trade["currentUnits"])
@@ -476,8 +751,8 @@ class TradingService:
                     raise SafetyError("Cannot replace a guaranteed stop")
                 if remove_trailing_stop and not existing_trailing:
                     raise SafetyError(f"Trade {id_} has no trailing stop to remove")
-                stop = stop_loss if stop_loss is not None else existing_stop.get("price")
-                take = take_profit if take_profit is not None else existing_take.get("price")
+                stop = rounded_stop_req if stop_loss is not None else existing_stop.get("price")
+                take = rounded_take_req if take_profit is not None else existing_take.get("price")
                 has_trailing_after = (
                     False
                     if remove_trailing_stop
@@ -532,6 +807,42 @@ class TradingService:
             total_risk *= conversion(quote, spec, account, "accountLoss")
             if total_risk > self.client.settings.max_risk_per_trade:
                 raise SafetyError("Amended position risk exceeds MAX_RISK_PER_TRADE")
+
+            classification = classify_modify_position(
+                live_trades,
+                spec.name,
+                stop_loss=rounded_stop_req,
+                take_profit=rounded_take_req,
+                trailing_distance=new_trailing_distance,
+                remove_trailing_stop=remove_trailing_stop,
+            )
+            fp = self._mutation_fingerprint(
+                "modify_position",
+                {
+                    "instrument": spec.name,
+                    "side": side,
+                    "stop_loss": str(rounded_stop_req) if rounded_stop_req is not None else None,
+                    "take_profit": str(rounded_take_req) if rounded_take_req is not None else None,
+                    "trailing_distance": (
+                        str(new_trailing_distance) if new_trailing_distance is not None else None
+                    ),
+                    "remove_trailing_stop": bool(remove_trailing_stop),
+                    "trade_ids": sorted(ids),
+                },
+            )
+            prep, is_autonomous, validated_reason, resolved_bot = self._gate_mutation(
+                tool="modify_position",
+                fingerprint=fp,
+                classification=classification,
+                reason=reason,
+                bot=bot,
+                prepare_only=prepare_only,
+                confirmation_token=confirmation_token,
+                autonomous=autonomous,
+            )
+            if prep is not None:
+                return {**prep, "instrument": spec.name, "risk_amount": total_risk}
+
             results = []
             for id_, body in updates:
                 scope = ("protect", id_)
@@ -554,7 +865,7 @@ class TradingService:
                         f"Protective update failed/unknown for {id_}; processed trade IDs: "
                         f"{[r['trade_id'] for r in results]}; {error}"
                     ) from None
-            return {
+            response = {
                 "updated_trades": [
                     result for result in results if not result["reconciliation_required"]
                 ],
@@ -562,9 +873,54 @@ class TradingService:
                 "unattempted_trade_ids": [id_ for id_, _ in updates[len(results) :]],
                 "risk_amount": total_risk,
             }
+            if is_autonomous:
+                tx_ids = [
+                    tx_id
+                    for r in results
+                    for tx_id in (r.get("exit_transaction_ids") or {}).values()
+                    if tx_id
+                ]
+                journal_status = (
+                    "updated"
+                    if results and all(not r["reconciliation_required"] for r in results)
+                    else "reconciliation_required"
+                )
+                entry = self.journal.append(
+                    timestamp=self.orders.clock(),
+                    bot=resolved_bot,
+                    tool="modify_position",
+                    reason=validated_reason or "",
+                    instrument=spec.name,
+                    target_ids=ids,
+                    classification=classification,
+                    transaction_ids=tx_ids,
+                    status=journal_status,
+                )
+                response["autonomy"] = {
+                    "mode": self.client.settings.autonomy,
+                    "executed_autonomously": True,
+                    "classification": classification.classification,
+                    "classification_details": list(classification.reasons),
+                    "bot": resolved_bot,
+                    "reason": validated_reason,
+                    "journal_entry_id": entry["id"],
+                }
+            return response
 
-    async def close_position(self, instrument, side, units="ALL"):
-        mutation_allowed(self.client.settings)
+    async def close_position(
+        self,
+        instrument,
+        side,
+        units="ALL",
+        *,
+        reason: str | None = None,
+        bot: str | None = None,
+        prepare_only: bool = False,
+        confirmation_token: str | None = None,
+        autonomous: bool = False,
+    ):
+        if not prepare_only:
+            mutation_allowed(self.client.settings)
         if side not in ("long", "short", "both"):
             raise SafetyError("side must be long, short or both")
         if side == "both" and units.upper() != "ALL":
@@ -572,7 +928,7 @@ class TradingService:
         async with self.orders.lock:
             spec, _ = await self.instruments.resolve(instrument)
             position = (await self.client.get(f"/positions/{spec.name}"))["position"]
-            body, expected_units = {}, {}
+            body, expected_units, available_by_side, target_ids = {}, {}, {}, []
             for selected in ("long", "short") if side == "both" else (side,):
                 available = abs(dec(position[selected]["units"]))
                 if available == 0:
@@ -599,11 +955,58 @@ class TradingService:
                     resolved = str(quantity)
                 body[f"{selected}Units"] = resolved
                 expected_units[selected] = quantity
+                available_by_side[selected] = available
+                target_ids.extend(str(t) for t in position[selected].get("tradeIDs", []))
             if not body:
                 raise SafetyError("Position has no open units")
+
+            classification = classify_close_position(spec.name, expected_units, available_by_side)
+            fp = self._mutation_fingerprint(
+                "close_position",
+                {"instrument": spec.name, "side": side, "body": body},
+            )
+            prep, is_autonomous, validated_reason, resolved_bot = self._gate_mutation(
+                tool="close_position",
+                fingerprint=fp,
+                classification=classification,
+                reason=reason,
+                bot=bot,
+                prepare_only=prepare_only,
+                confirmation_token=confirmation_token,
+                autonomous=autonomous,
+            )
+            if prep is not None:
+                return {**prep, "instrument": spec.name, "resolved_close": body}
+
             scope = ("close", spec.name)
             async with self.orders.write_guard(scope):
                 raw = await self.client.mutate("PUT", f"/positions/{spec.name}/close", body)
                 result = close_result(raw, body, expected_units)
                 self.orders.record_outcome(scope, result)
+            if is_autonomous:
+                tx_ids = [
+                    side_res["transaction_id"]
+                    for side_res in (result.get("sides") or {}).values()
+                    if side_res.get("transaction_id")
+                ]
+                entry = self.journal.append(
+                    timestamp=self.orders.clock(),
+                    bot=resolved_bot,
+                    tool="close_position",
+                    reason=validated_reason or "",
+                    instrument=spec.name,
+                    target_ids=target_ids,
+                    classification=classification,
+                    transaction_ids=tx_ids,
+                    status=result["status"],
+                )
+                result["autonomy"] = {
+                    "mode": self.client.settings.autonomy,
+                    "executed_autonomously": True,
+                    "classification": classification.classification,
+                    "classification_details": list(classification.reasons),
+                    "bot": resolved_bot,
+                    "reason": validated_reason,
+                    "journal_entry_id": entry["id"],
+                }
             return result

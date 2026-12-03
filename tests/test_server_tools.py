@@ -26,6 +26,7 @@ TOOLS = {
     "close_position",
     "get_transactions",
     "get_trade_history",
+    "get_action_journal",
     "subscribe_events",
     "list_event_subscriptions",
     "unsubscribe_events",

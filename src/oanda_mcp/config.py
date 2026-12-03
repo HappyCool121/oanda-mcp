@@ -12,7 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from .models import Granularity
 
 _INSTRUMENT_PATTERN = re.compile(r"[A-Z0-9]+_[A-Z0-9]+")
-_OPTIONAL_ENV_FIELDS = {"allowed_instruments", "max_open_positions", "max_daily_loss"}
+_OPTIONAL_ENV_FIELDS = {
+    "allowed_instruments",
+    "max_open_positions",
+    "max_daily_loss",
+    "bot_name",
+    "action_journal_path",
+}
 
 
 def _parse_allowed_instruments(value) -> tuple[str, ...] | None:
@@ -85,6 +91,9 @@ class Settings(BaseModel):
     )
     daily_loss_include_prospective: bool = False
     approval_max_drift_pips: Decimal = Field(default=Decimal("25"), ge=0)
+    autonomy: Literal["off", "protective"] = "off"
+    bot_name: str | None = None
+    action_journal_path: str | None = None
 
     @field_validator("allowed_instruments", mode="before")
     @classmethod
@@ -121,6 +130,9 @@ class Settings(BaseModel):
             "environment": "OANDA_ENV",
             "allow_live": "OANDA_ALLOW_LIVE",
             "trading_disabled": "OANDA_TRADING_DISABLED",
+            "autonomy": "OANDA_AUTONOMY",
+            "bot_name": "OANDA_BOT_NAME",
+            "action_journal_path": "OANDA_ACTION_JOURNAL_PATH",
         }
         data = {}
         for field in cls.model_fields:

@@ -66,6 +66,7 @@ def isolated_environment(monkeypatch, request):
 def isolated_listener_db(isolated_environment, monkeypatch, tmp_path):
     # Tests never touch ~/.local/share/oanda-mcp or a real Orca CLI.
     monkeypatch.setenv("OANDA_LISTENER_DB", str(tmp_path / "listener.sqlite3"))
+    monkeypatch.setenv("OANDA_ACTION_JOURNAL_PATH", str(tmp_path / "action-journal.jsonl"))
     monkeypatch.setenv("ORCA_CLI_COMMAND", "/nonexistent/orca-for-tests")
 
 

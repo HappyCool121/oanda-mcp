@@ -222,6 +222,29 @@ def create_server(settings: Settings | None = None, store_path=None):
         return {"cancelled": event_store().cancel_alert(alert_id), "alert_id": alert_id}
 
     @app.tool(annotations=local_read)
+    async def get_action_journal(
+        limit: int = 50,
+        bot: str | None = None,
+        instrument: str | None = None,
+        tool: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict:
+        """Read-only local journal of autonomous protective actions executed under
+        OANDA_AUTONOMY=protective, newest first; optional filters by bot, instrument,
+        tool, and ISO start/end timestamps."""
+        return clean(
+            await service.get_action_journal(
+                limit=limit,
+                bot=bot,
+                instrument=instrument,
+                tool=tool,
+                start=start,
+                end=end,
+            )
+        )
+
+    @app.tool(annotations=local_read)
     async def listener_status() -> dict:
         """oanda-listener health: connection state, last OANDA heartbeat and transaction ID,
         queued (undelivered) messages, active alerts, and whether it needs attention."""
@@ -258,10 +281,21 @@ def create_server(settings: Settings | None = None, store_path=None):
         take_profit: Decimal | None = None,
         stop_loss: Decimal | None = None,
         expires_at: datetime | None = None,
+        prepare_only: bool = False,
+        confirmation_token: str | None = None,
     ) -> dict:
-        """User-approved amendment of pending LIMIT/STOP; validates revised exits/size/risk."""
+        """User-approved amendment of pending LIMIT/STOP; validates revised exits/size/risk.
+        Always requires owner approval (never autonomous even under OANDA_AUTONOMY=protective)."""
         return clean(
-            await service.modify_order(order_id, entry_price, take_profit, stop_loss, expires_at)
+            await service.modify_order(
+                order_id,
+                entry_price,
+                take_profit,
+                stop_loss,
+                expires_at,
+                prepare_only=prepare_only,
+                confirmation_token=confirmation_token,
+            )
         )
 
     @app.tool(annotations=write)
@@ -269,9 +303,27 @@ def create_server(settings: Settings | None = None, store_path=None):
         order_id: str | None = None,
         all_orders: bool = False,
         instrument: str | None = None,
+        reason: str | None = None,
+        bot: str | None = None,
+        prepare_only: bool = False,
+        confirmation_token: str | None = None,
+        autonomous: bool = False,
     ) -> dict:
-        """User-approved cancel; exactly one ID OR explicit all_orders=true (optional filter)."""
-        return clean(await service.cancel_order(order_id, all_orders, instrument))
+        """Cancel pending order(s): exactly one ID OR explicit all_orders=true (optional filter).
+        Under OANDA_AUTONOMY=protective, cancelling pending ENTRY orders only runs autonomously
+        when a non-empty reason is given; protective SL/TP/trailing orders require approval."""
+        return clean(
+            await service.cancel_order(
+                order_id,
+                all_orders,
+                instrument,
+                reason=reason,
+                bot=bot,
+                prepare_only=prepare_only,
+                confirmation_token=confirmation_token,
+                autonomous=autonomous,
+            )
+        )
 
     @app.tool(annotations=write)
     async def modify_position(
@@ -281,10 +333,16 @@ def create_server(settings: Settings | None = None, store_path=None):
         side: Literal["long", "short"] | None = None,
         trailing_stop_pips: Decimal | None = None,
         remove_trailing_stop: bool = False,
+        reason: str | None = None,
+        bot: str | None = None,
+        prepare_only: bool = False,
+        confirmation_token: str | None = None,
+        autonomous: bool = False,
     ) -> dict:
         """Protective updates on open trades (fixed stop_loss, take_profit, and/or native
-        trailing_stop_pips / remove_trailing_stop). Refuses removing a trailing stop unless
-        a fixed stop-loss remains."""
+        trailing_stop_pips / remove_trailing_stop). Under OANDA_AUTONOMY=protective, strictly
+        tightening/adding stops or adding/tightening trailing stops runs autonomously with a
+        non-empty reason; widening, removing stops, or changing take_profit requires approval."""
         return clean(
             await service.modify_position(
                 instrument,
@@ -293,6 +351,11 @@ def create_server(settings: Settings | None = None, store_path=None):
                 side,
                 trailing_stop_pips=trailing_stop_pips,
                 remove_trailing_stop=remove_trailing_stop,
+                reason=reason,
+                bot=bot,
+                prepare_only=prepare_only,
+                confirmation_token=confirmation_token,
+                autonomous=autonomous,
             )
         )
 
@@ -301,9 +364,27 @@ def create_server(settings: Settings | None = None, store_path=None):
         instrument: str,
         side: Literal["long", "short", "both"],
         units: str = "ALL",
+        reason: str | None = None,
+        bot: str | None = None,
+        prepare_only: bool = False,
+        confirmation_token: str | None = None,
+        autonomous: bool = False,
     ) -> dict:
-        """User-approved close: units ALL, explicit positive quantity, or percent e.g. 50%."""
-        return clean(await service.close_position(instrument, side, units))
+        """Close open units: ALL, explicit positive quantity, or percent e.g. 50%.
+        Under OANDA_AUTONOMY=protective, partial or full closes run autonomously when a
+        non-empty reason is provided."""
+        return clean(
+            await service.close_position(
+                instrument,
+                side,
+                units,
+                reason=reason,
+                bot=bot,
+                prepare_only=prepare_only,
+                confirmation_token=confirmation_token,
+                autonomous=autonomous,
+            )
+        )
 
     return app
 
