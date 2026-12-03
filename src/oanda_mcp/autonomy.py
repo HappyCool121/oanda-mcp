@@ -84,6 +84,66 @@ def validate_strategy(value: str | None) -> str | None:
     return cleaned
 
 
+def build_client_extensions(
+    bot: str, strategy: str | None = None, existing: dict | None = None
+) -> dict:
+    """Merge bot/strategy into OANDA clientExtensions while preserving existing metadata."""
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged["tag"] = f"{BOT_TAG_PREFIX}{bot}"
+    if strategy is not None:
+        merged["comment"] = strategy
+    return merged
+
+
+def parse_client_extensions(ext: dict | None) -> tuple[str | None, str | None]:
+    """Extract (bot, strategy) from an OANDA clientExtensions dict."""
+    if not isinstance(ext, dict):
+        return None, None
+    bot = None
+    raw_tag = ext.get("tag")
+    if isinstance(raw_tag, str):
+        stripped_tag = raw_tag.strip()
+        if stripped_tag.startswith(BOT_TAG_PREFIX):
+            candidate = stripped_tag[len(BOT_TAG_PREFIX) :].strip()
+            if candidate:
+                bot = candidate
+    strategy = None
+    raw_comment = ext.get("comment")
+    if isinstance(raw_comment, str):
+        stripped_comment = raw_comment.strip()
+        if stripped_comment:
+            strategy = stripped_comment
+    return bot, strategy
+
+
+def extract_fill_tags(tx: dict) -> tuple[str | None, str | None]:
+    """Extract (bot, strategy) from an OANDA ORDER_FILL transaction."""
+    bot: str | None = None
+    strategy: str | None = None
+    candidates: list[dict | None] = []
+    opened = tx.get("tradeOpened")
+    if isinstance(opened, dict):
+        candidates.append(opened.get("clientExtensions"))
+    candidates.append(tx.get("clientExtensions"))
+    reduced = tx.get("tradeReduced")
+    if isinstance(reduced, dict):
+        candidates.append(reduced.get("clientExtensions"))
+    closed = tx.get("tradesClosed")
+    if isinstance(closed, list):
+        for item in closed:
+            if isinstance(item, dict):
+                candidates.append(item.get("clientExtensions"))
+    for ext in candidates:
+        b, s = parse_client_extensions(ext)
+        if bot is None and b is not None:
+            bot = b
+        if strategy is None and s is not None:
+            strategy = s
+        if bot is not None and strategy is not None:
+            break
+    return bot, strategy
+
+
 def validate_reason(reason: str | None) -> str:
     """Autonomous mutations require a non-empty free-text reason."""
     if not isinstance(reason, str):

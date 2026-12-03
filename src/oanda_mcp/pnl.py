@@ -123,7 +123,14 @@ def _opt_fee_dec(tx: dict, field: str) -> Decimal:
 
 
 def _normalize_fill(
-    tx: dict, pl: Decimal, financing: Decimal, commission: Decimal, guaranteed_fee: Decimal
+    tx: dict,
+    pl: Decimal,
+    financing: Decimal,
+    commission: Decimal,
+    guaranteed_fee: Decimal,
+    *,
+    bot: str | None = None,
+    strategy: str | None = None,
 ) -> dict:
     trade_opened = tx.get("tradeOpened")
     trades_closed = tx.get("tradesClosed")
@@ -140,6 +147,8 @@ def _normalize_fill(
         "financing": str(financing),
         "commission": str(commission),
         "guaranteed_execution_fee": str(guaranteed_fee),
+        "bot": bot,
+        "strategy": strategy,
         "trade_opened_id": trade_opened.get("tradeID") if isinstance(trade_opened, dict) else None,
         "trades_closed_ids": (
             [
@@ -181,7 +190,11 @@ async def _fetch_period_pnl_impl(
     end_utc: datetime,
     max_pages: int,
     fail_on_truncation: bool,
+    bot_filter: str | None = None,
+    strategy_filter: str | None = None,
 ) -> dict:
+    from .autonomy import extract_fill_tags
+
     if start_utc.tzinfo is None or end_utc.tzinfo is None:
         raise SafetyError("start_utc and end_utc must be timezone-aware")
     start_utc = start_utc.astimezone(UTC)
@@ -234,6 +247,8 @@ async def _fetch_period_pnl_impl(
     losing_closes = 0
     fills: list[dict] = []
     seen_ids: set[str] = set()
+    trade_tags: dict[str, tuple[str | None, str | None]] = {}
+    tag_filtering = bot_filter is not None or strategy_filter is not None
 
     for page_url in pages[:max_pages]:
         if not isinstance(page_url, str):
@@ -263,6 +278,35 @@ async def _fetch_period_pnl_impl(
                 seen_ids.add(tx_id_str)
             tx_type = tx.get("type")
             if tx_type == "ORDER_FILL":
+                fill_bot, fill_strategy = extract_fill_tags(tx)
+                trade_opened = tx.get("tradeOpened")
+                if isinstance(trade_opened, dict) and trade_opened.get("tradeID"):
+                    tid_open = str(trade_opened["tradeID"])
+                    if fill_bot is not None or fill_strategy is not None:
+                        trade_tags[tid_open] = (fill_bot, fill_strategy)
+                if fill_bot is None or fill_strategy is None:
+                    related_ids: list[str] = []
+                    reduced = tx.get("tradeReduced")
+                    if isinstance(reduced, dict) and reduced.get("tradeID"):
+                        related_ids.append(str(reduced["tradeID"]))
+                    closed = tx.get("tradesClosed")
+                    if isinstance(closed, list):
+                        for item in closed:
+                            if isinstance(item, dict) and item.get("tradeID"):
+                                related_ids.append(str(item["tradeID"]))
+                    for rid in related_ids:
+                        if rid in trade_tags:
+                            tb, ts = trade_tags[rid]
+                            if fill_bot is None:
+                                fill_bot = tb
+                            if fill_strategy is None:
+                                fill_strategy = ts
+                            if fill_bot is not None and fill_strategy is not None:
+                                break
+                if bot_filter is not None and fill_bot != bot_filter:
+                    continue
+                if strategy_filter is not None and fill_strategy != strategy_filter:
+                    continue
                 pl = _opt_dec(tx, "pl")
                 fin = _opt_dec(tx, "financing")
                 comm = _opt_fee_dec(tx, "commission")
@@ -286,11 +330,15 @@ async def _fetch_period_pnl_impl(
                         winning_closes += 1
                     elif pl < 0:
                         losing_closes += 1
-                fills.append(_normalize_fill(tx, pl, fin, comm, gfee))
+                fills.append(
+                    _normalize_fill(tx, pl, fin, comm, gfee, bot=fill_bot, strategy=fill_strategy)
+                )
             elif tx_type == "DAILY_FINANCING":
-                financing += _opt_dec(tx, "financing")
+                if not tag_filtering:
+                    financing += _opt_dec(tx, "financing")
             elif tx_type == "DIVIDEND_ADJUSTMENT":
-                dividend_adjustment += _opt_dec(tx, "dividendAdjustment")
+                if not tag_filtering:
+                    dividend_adjustment += _opt_dec(tx, "dividendAdjustment")
 
     net_realized_pl = (
         trading_pl + financing + dividend_adjustment - commission - guaranteed_execution_fee
@@ -318,11 +366,24 @@ async def fetch_period_pnl(
     end_utc: datetime,
     max_pages: int = 20,
     fail_on_truncation: bool = True,
+    *,
+    bot: str | None = None,
+    strategy: str | None = None,
 ) -> dict:
     """Fetch and sum exact Decimal realized P&L across a UTC period."""
+    from .autonomy import validate_bot_name, validate_strategy
+
+    bot_filter = validate_bot_name(bot) if bot is not None else None
+    strategy_filter = validate_strategy(strategy) if strategy is not None else None
     try:
         return await _fetch_period_pnl_impl(
-            client, start_utc, end_utc, max_pages=max_pages, fail_on_truncation=fail_on_truncation
+            client,
+            start_utc,
+            end_utc,
+            max_pages=max_pages,
+            fail_on_truncation=fail_on_truncation,
+            bot_filter=bot_filter,
+            strategy_filter=strategy_filter,
         )
     except SafetyError:
         raise

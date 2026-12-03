@@ -4,6 +4,7 @@ import re
 from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlparse
 
+from .autonomy import parse_client_extensions, validate_bot_name, validate_strategy
 from .client import OANDAClient
 from .safety import SafetyError, broker_id
 
@@ -145,6 +146,7 @@ def _parse_timestamp(value, name: str) -> datetime:
 
 def _format_trade(item: dict) -> dict:
     units = item.get("initialUnits")
+    bot, strategy = parse_client_extensions(item.get("clientExtensions"))
     return {
         "trade_id": item.get("id"),
         "instrument": item.get("instrument"),
@@ -157,6 +159,8 @@ def _format_trade(item: dict) -> dict:
         "open_time": item.get("openTime"),
         "close_time": item.get("closeTime"),
         "closing_transaction_ids": item.get("closingTransactionIDs", []),
+        "bot": bot,
+        "strategy": strategy,
     }
 
 
@@ -166,6 +170,8 @@ async def get_trade_history(
     count=50,
     start=None,
     end=None,
+    bot=None,
+    strategy=None,
 ):
     if not 1 <= int(count) <= 500:
         raise SafetyError("count must be between 1 and 500")
@@ -174,8 +180,15 @@ async def get_trade_history(
     end_dt = _parse_timestamp(end, "end") if end is not None else None
     if start_dt is not None and end_dt is not None and start_dt > end_dt:
         raise SafetyError("start must not be after end")
+    bot_filter = validate_bot_name(bot) if bot is not None else None
+    strategy_filter = validate_strategy(strategy) if strategy is not None else None
 
-    filtering = start_dt is not None or end_dt is not None
+    filtering = (
+        start_dt is not None
+        or end_dt is not None
+        or bot_filter is not None
+        or strategy_filter is not None
+    )
     if not filtering:
         params = {"state": "CLOSED", "count": target_count}
         if instrument_name:
@@ -209,15 +222,21 @@ async def get_trade_history(
                 seen_ids.add(tid_str)
                 if tid_str.isdigit():
                     numeric_ids.append(int(tid_str))
-            close_raw = item.get("closeTime")
-            if close_raw is None:
+            if start_dt is not None or end_dt is not None:
+                close_raw = item.get("closeTime")
+                if close_raw is None:
+                    continue
+                close_dt = _parse_timestamp(close_raw, "closeTime")
+                if start_dt is not None and close_dt < start_dt:
+                    continue
+                if end_dt is not None and close_dt > end_dt:
+                    continue
+            formatted = _format_trade(item)
+            if bot_filter is not None and formatted["bot"] != bot_filter:
                 continue
-            close_dt = _parse_timestamp(close_raw, "closeTime")
-            if start_dt is not None and close_dt < start_dt:
+            if strategy_filter is not None and formatted["strategy"] != strategy_filter:
                 continue
-            if end_dt is not None and close_dt > end_dt:
-                continue
-            trades.append(_format_trade(item))
+            trades.append(formatted)
             if len(trades) >= target_count:
                 return {
                     "trades": trades[:target_count],

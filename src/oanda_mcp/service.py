@@ -278,6 +278,8 @@ class TradingService:
         self,
         start: str | datetime | None = None,
         end: str | datetime | None = None,
+        bot: str | None = None,
+        strategy: str | None = None,
     ):
         settings = self.client.settings
         now = self.orders.clock()
@@ -310,7 +312,14 @@ class TradingService:
         sanitized_account = {name: raw_account.get(key) for name, key in account_fields.items()}
         open_positions = (await self.get_positions())["positions"]
         pending_orders = (await self.get_orders())["orders"]
-        pnl = await fetch_period_pnl(self.client, start_utc, end_utc, fail_on_truncation=False)
+        pnl = await fetch_period_pnl(
+            self.client,
+            start_utc,
+            end_utc,
+            fail_on_truncation=False,
+            bot=bot,
+            strategy=strategy,
+        )
 
         current_day_start = trading_day_start(
             now, settings.daily_loss_reset_tz, settings.daily_loss_reset_hour
@@ -318,7 +327,8 @@ class TradingService:
         raw_unrealized = raw_account.get("unrealizedPL")
         unrealized_pl = dec(raw_unrealized) if raw_unrealized is not None else Decimal("0")
         daily_loss_truncated = False
-        if window_kind == "current_session":
+        is_tag_filtered = bot is not None or strategy is not None
+        if window_kind == "current_session" and not is_tag_filtered:
             daily_loss_used = compute_daily_loss(
                 pnl["net_realized_pl"], unrealized_pl, settings.daily_loss_mode
             )

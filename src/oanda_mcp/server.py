@@ -112,11 +112,16 @@ def create_server(settings: Settings | None = None, store_path=None):
         return clean(await service.get_positions(instrument))
 
     @app.tool(annotations=read)
-    async def get_daily_summary(start: str | None = None, end: str | None = None) -> dict:
+    async def get_daily_summary(
+        start: str | None = None,
+        end: str | None = None,
+        bot: str | None = None,
+        strategy: str | None = None,
+    ) -> dict:
         """Session P&L, fills, sanitized account snapshot, open positions, pending orders,
         and guardrail headroom. Defaults to the current FX session or just-completed 24h
-        session within 3h of rollover; optional ISO start/end override."""
-        return clean(await service.get_daily_summary(start, end))
+        session within 3h of rollover; optional ISO start/end and bot/strategy filters."""
+        return clean(await service.get_daily_summary(start, end, bot=bot, strategy=strategy))
 
     @app.tool(annotations=read)
     async def get_transactions(
@@ -138,12 +143,19 @@ def create_server(settings: Settings | None = None, store_path=None):
         count: int = 50,
         start: str | None = None,
         end: str | None = None,
+        bot: str | None = None,
+        strategy: str | None = None,
     ) -> dict:
-        """Closed trades, newest first, with realized P&L; optional instrument and start/end
-        ISO timestamps filtering by closeTime (scans up to 10 pages of 500 closed trades and
-        sets truncated=true if older pages remain); count 1-500."""
+        """Closed trades, newest first, with realized P&L, bot, and strategy tags; optional
+        instrument, bot, strategy, and start/end ISO timestamps filtering by closeTime (scans
+        up to 10 pages of 500 closed trades and sets truncated=true if older pages remain);
+        count 1-500."""
         name = (await service.instruments.resolve(instrument))[0].name if instrument else None
-        return clean(await history.get_trade_history(service.client, name, count, start, end))
+        return clean(
+            await history.get_trade_history(
+                service.client, name, count, start, end, bot=bot, strategy=strategy
+            )
+        )
 
     @app.tool(
         annotations=local_write,
@@ -256,16 +268,22 @@ def create_server(settings: Settings | None = None, store_path=None):
         reference_price: Decimal | None = None,
         max_drift_pips: Decimal | None = None,
         approval_item_id: str | None = None,
+        strategy: str | None = None,
+        bot: str | None = None,
     ) -> dict:
         """Read-only preview; never submits. Show preview and request user approval.
-        On one-tap Approve, re-prepare with canonical_intent, reference_price,
-        optional max_drift_pips, and approval_item_id before place_order."""
+        Tags orders and opened trades with bot (OANDA_BOT_NAME > bot arg > 'unknown') and
+        optional strategy in OANDA client extensions. On one-tap Approve, re-prepare with
+        canonical_intent, reference_price, optional max_drift_pips, and approval_item_id
+        before place_order."""
         return clean(
             await service.orders.prepare(
                 intent,
                 reference_price=reference_price,
                 max_drift_pips=max_drift_pips,
                 approval_item_id=approval_item_id,
+                strategy=strategy,
+                bot=bot,
             )
         )
 

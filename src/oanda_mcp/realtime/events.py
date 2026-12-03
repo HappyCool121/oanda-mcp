@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
+from ..autonomy import extract_fill_tags, parse_client_extensions
+
 MARGIN_CALL_TYPES = {
     "MARGIN_CALL_ENTER",
     "MARGIN_CALL_EXTEND",
@@ -113,6 +115,8 @@ class OrderInfo:
     type: str | None = None
     instrument: str | None = None
     trade_id: str | None = None
+    bot: str | None = None
+    strategy: str | None = None
 
 
 @dataclass
@@ -127,29 +131,68 @@ class Event:
     time: str | None
     delayed: bool = False
     order: OrderInfo | None = None
+    bot: str | None = None
+    strategy: str | None = None
 
 
 class OrderBook:
-    """Bounded memory of order id -> (type, instrument, trade) learned from the stream."""
+    """Bounded memory of order id -> (type, instrument, trade, tags) learned from the stream."""
 
     def __init__(self, limit=5000):
         self.limit = limit
         self.orders: dict[str, OrderInfo] = {}
+        self.trade_tags: dict[str, tuple[str | None, str | None]] = {}
 
     def learn(self, tx: dict):
-        if tx.get("type") in ORDER_CREATES and tx.get("id"):
+        tx_type = tx.get("type")
+        if tx_type in ORDER_CREATES and tx.get("id"):
+            bot, strategy = parse_client_extensions(
+                tx.get("tradeClientExtensions") or tx.get("clientExtensions")
+            )
+            if bot is None or strategy is None:
+                b2, s2 = parse_client_extensions(tx.get("clientExtensions"))
+                bot = bot or b2
+                strategy = strategy or s2
             self.remember(
                 str(tx["id"]),
-                OrderInfo(tx.get("type"), tx.get("instrument"), tx.get("tradeID")),
+                OrderInfo(tx_type, tx.get("instrument"), tx.get("tradeID"), bot, strategy),
             )
+        elif tx_type == "ORDER_FILL":
+            bot, strategy = self.tags_for_fill(tx)
+            opened = tx.get("tradeOpened")
+            if isinstance(opened, dict) and opened.get("tradeID"):
+                if bot is not None or strategy is not None:
+                    self.remember_trade_tags(str(opened["tradeID"]), bot, strategy)
 
     def remember(self, order_id: str, info: OrderInfo):
         self.orders[order_id] = info
         while len(self.orders) > self.limit:
             self.orders.pop(next(iter(self.orders)))
 
+    def remember_trade_tags(self, trade_id: str, bot: str | None, strategy: str | None):
+        self.trade_tags[trade_id] = (bot, strategy)
+        while len(self.trade_tags) > self.limit:
+            self.trade_tags.pop(next(iter(self.trade_tags)))
+
     def get(self, order_id) -> OrderInfo | None:
         return self.orders.get(str(order_id)) if order_id is not None else None
+
+    def tags_for_fill(self, tx: dict) -> tuple[str | None, str | None]:
+        bot, strategy = extract_fill_tags(tx)
+        if bot is None or strategy is None:
+            info = self.get(tx.get("orderID"))
+            if info is not None:
+                bot = bot or info.bot
+                strategy = strategy or info.strategy
+        if bot is None or strategy is None:
+            for tid in fill_trade_ids(tx):
+                if tid in self.trade_tags:
+                    tb, ts = self.trade_tags[tid]
+                    bot = bot or tb
+                    strategy = strategy or ts
+                    if bot is not None and strategy is not None:
+                        break
+        return bot, strategy
 
 
 def fill_trade_ids(tx: dict) -> set[str]:
@@ -170,9 +213,14 @@ def classify(tx: dict, orders: OrderBook | None = None, delayed=False) -> Event 
     except (KeyError, TypeError, ValueError):
         return None
     order, trade_ids, instrument = None, set(), tx.get("instrument")
+    bot, strategy = None, None
     if type_ == "ORDER_FILL":
         kinds = {"fill", FILL_KINDS.get(tx.get("reason"), ("fill_other", ""))[0]}
         trade_ids = fill_trade_ids(tx)
+        if orders is not None:
+            bot, strategy = orders.tags_for_fill(tx)
+        else:
+            bot, strategy = extract_fill_tags(tx)
     elif type_ == "ORDER_CANCEL":
         kinds = {"cancel"}
         order = (orders.get(tx.get("orderID")) if orders else None) or OrderInfo()
@@ -192,6 +240,8 @@ def classify(tx: dict, orders: OrderBook | None = None, delayed=False) -> Event 
         time=tx.get("time"),
         delayed=delayed,
         order=order,
+        bot=bot,
+        strategy=strategy,
     )
 
 
@@ -314,19 +364,31 @@ def _price(tx: dict):
     return tx.get("price") or tx.get("fullVWAP")
 
 
-def _fill_subject(tx: dict, currency: str | None) -> str:
+def _tag_suffix(bot: str | None, strategy: str | None) -> str:
+    parts = []
+    if bot:
+        parts.append(f"bot: {bot}")
+    if strategy:
+        parts.append(f"strategy: {strategy}")
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
+def _fill_subject(
+    tx: dict, currency: str | None, *, bot: str | None = None, strategy: str | None = None
+) -> str:
     label = FILL_KINDS.get(tx.get("reason"), ("", "order"))[1] or "order"
     name = display(tx.get("instrument"))
     price = _price(tx)
     closed = _closed_units(tx)
     pl = signed(tx.get("pl"))
     money = f", {pl} {currency}" if pl and currency else (f", P&L {pl}" if pl else "")
+    suffix = _tag_suffix(bot, strategy)
     if closed:
         size = f"{closed.normalize():f} {plural(closed)}"
-        return f"{name} {label} filled: {size} closed at {price}{money}"
+        return f"{name} {label} filled: {size} closed at {price}{money}{suffix}"
     units = absolute(tx.get("units"))
     side = "buy" if not str(tx.get("units", "")).startswith("-") else "sell"
-    return f"{name} {label} filled: {side} {units.normalize():f} {plural(units)} at {price}"
+    return f"{name} {label} filled: {side} {units.normalize():f} {plural(units)} at {price}{suffix}"
 
 
 def _cancel_line(event: Event) -> str:
@@ -381,7 +443,7 @@ def primary(group: Group) -> Event:
 def subject_for(group: Group, currency: str | None) -> str:
     lead = primary(group)
     if lead.type == "ORDER_FILL":
-        text = _fill_subject(lead.raw, currency)
+        text = _fill_subject(lead.raw, currency, bot=lead.bot, strategy=lead.strategy)
     elif lead.type == "ORDER_CANCEL":
         line = _cancel_line(lead)
         text = (
@@ -415,6 +477,10 @@ def _event_lines(event: Event, currency: str | None) -> list[str]:
             if tx.get(key) not in (None, "0", "0.0000"):
                 lines.append(f"  {label}: {tx.get(key)}")
         lines.append(f"  Order ID: {tx.get('orderID')}")
+        if event.bot:
+            lines.append(f"  Bot: {event.bot}")
+        if event.strategy:
+            lines.append(f"  Strategy: {event.strategy}")
     elif event.type == "ORDER_CANCEL":
         lines.append(f"  Detail: {_cancel_line(event)}")
         lines.append(f"  Reason: {tx.get('reason')}")
@@ -446,6 +512,10 @@ def body_for(group: Group, currency: str | None) -> str:
             f"Realized P&L: {signed(tx.get('pl')) or 'n/a'}"
             + (f" {currency}" if currency and tx.get("pl") else ""),
         ]
+        if lead.bot:
+            lines.append(f"Bot: {lead.bot}")
+        if lead.strategy:
+            lines.append(f"Strategy: {lead.strategy}")
     elif lead.type == "ORDER_CANCEL":
         lines.append(f"Reason: {lead.raw.get('reason')}")
     else:

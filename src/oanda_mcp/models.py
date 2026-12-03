@@ -97,6 +97,8 @@ class OrderIntent(Model):
     size: Size | None = None
     expires_at: datetime | None = None
     expires_in_seconds: int | None = Field(default=None, gt=0)
+    strategy: str | None = None
+    bot: str | None = None
 
     @model_validator(mode="after")
     def coherent(self):

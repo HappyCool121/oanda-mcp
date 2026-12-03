@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
+from .autonomy import build_client_extensions, resolve_bot_name, validate_strategy
 from .client import RECONCILE, BrokerError, OANDAClient, UnknownMutation
 from .instruments import Instruments
 from .models import Absolute, OrderIntent, Size
@@ -527,9 +528,13 @@ class Orders:
         *,
         reference_price: Decimal | None = None,
         max_drift_pips: Decimal | None = None,
+        strategy: str | None = None,
+        bot: str | None = None,
     ):
         if max_drift_pips is not None and reference_price is None:
             raise SafetyError("max_drift_pips requires reference_price")
+        resolved_bot = resolve_bot_name(self.settings, bot if bot is not None else intent.bot)
+        clean_strategy = validate_strategy(strategy if strategy is not None else intent.strategy)
         spec, alias_note = await self.instruments.resolve(intent.instrument)
         quote = await price(self.client, spec, self.clock())
         require_fresh(quote)
@@ -586,6 +591,9 @@ class Orders:
             }
         if take is not None:
             order["takeProfitOnFill"] = {"price": str(take), "timeInForce": "GTC"}
+        if original is None:
+            order["clientExtensions"] = build_client_extensions(resolved_bot, clean_strategy)
+            order["tradeClientExtensions"] = build_client_extensions(resolved_bot, clean_strategy)
         if intent.order_type == "market":
             if stop is not None:
                 validate_market_stop(intent.direction, stop, quote)
@@ -698,6 +706,8 @@ class Orders:
             "currency": account["currency"],
             "risk_reward": rr,
             "market_price_at_prepare": exec_price,
+            "bot": resolved_bot,
+            "strategy": clean_strategy,
             "status": "preflight validated" if original else "awaiting confirmation",
         }
         return {"order": order}, preview, spec
@@ -712,6 +722,8 @@ class Orders:
         reference_price: Decimal | str | None = None,
         max_drift_pips: Decimal | str | None = None,
         approval_item_id: str | None = None,
+        strategy: str | None = None,
+        bot: str | None = None,
     ):
         # Preparation is read-only even with the kill switch engaged.
         ref_price = _validate_reference_price(reference_price)
@@ -723,7 +735,11 @@ class Orders:
             raise SafetyError(f"Approval item {item_id} was already submitted; refusing duplicate")
         intent = intent.model_copy(deep=True)
         payload, preview, spec = await self._build(
-            intent, reference_price=ref_price, max_drift_pips=max_drift
+            intent,
+            reference_price=ref_price,
+            max_drift_pips=max_drift,
+            strategy=strategy,
+            bot=bot,
         )
         prepared_at = self.clock()
         token = secrets.token_urlsafe(32)
@@ -735,7 +751,12 @@ class Orders:
             intent.size,
             approval_item_id=item_id,
         )
-        canonical = intent.model_copy(update={"instrument": spec.name})
+        canonical_updates = {"instrument": spec.name}
+        if strategy is not None:
+            canonical_updates["strategy"] = preview["strategy"]
+        if bot is not None:
+            canonical_updates["bot"] = bot
+        canonical = intent.model_copy(update=canonical_updates)
         canonical_intent = canonical.model_dump(mode="json", exclude_none=True)
         approval_context = {
             "prepared_at": prepared_at.isoformat(),
@@ -891,10 +912,12 @@ def preview_table(preview: dict):
             "modeled_margin",
             "currency",
             "risk_reward",
+            "bot",
+            "strategy",
             "status",
         ]
     )
-    rows = [(key, preview[key]) for key in keys]
+    rows = [(key, preview.get(key)) for key in keys]
     effect = preview["position_effect"]
     for key in (
         "hedging_enabled",
