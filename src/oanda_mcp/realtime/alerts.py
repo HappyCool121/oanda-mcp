@@ -28,6 +28,8 @@ from .streaming import Backoff, StreamError, StreamHTTPError, stream_messages
 log = logging.getLogger(__name__)
 INSTRUMENT = re.compile(r"[A-Z0-9]+_[A-Z0-9]+")
 BACKFILL_CHUNK_MINUTES = 4000  # strictly under OANDA's 5000-candle per-request cap
+BACKFILL_LIVE_TAIL_MARGIN = timedelta(seconds=60)
+BACKFILL_LIVE_COUNT = "5000"
 JUMP_BACKFILL_SECONDS = 60.0
 MIN_BACKFILL_GAP_SECONDS = 1.0
 TRIGGER_RULE = (
@@ -341,15 +343,21 @@ class PriceAlertWatcher:
         try:
             while cursor < window_end:
                 chunk_end = min(cursor + chunk, window_end)
-                is_live_tail = end_override is None and chunk_end == window_end
+                is_live_tail = end_override is None and (
+                    (window_end - cursor) <= chunk
+                    or chunk_end >= window_end - BACKFILL_LIVE_TAIL_MARGIN
+                )
                 params = {
                     "granularity": "M1",
                     "price": "BA",
                     "from": iso(cursor),
                 }
-                # Omit `to` on the final live-edge chunk so positive local clock skew
-                # never causes OANDA HTTP 400 "Time is in the future".
-                if not is_live_tail:
+                if is_live_tail:
+                    # Omit `to` on the live-edge tail so positive local clock skew never
+                    # triggers HTTP 400 "Time is in the future", and pass count=5000 so
+                    # OANDA does not truncate to its default count=500 (8h 20m).
+                    params["count"] = BACKFILL_LIVE_COUNT
+                else:
                     params["to"] = iso(chunk_end)
                 raw = await self.rest.request(
                     "GET", f"/v3/instruments/{instrument}/candles", params=params
@@ -357,7 +365,7 @@ class PriceAlertWatcher:
                 for candle in raw.get("candles") or []:
                     if isinstance(candle, dict) and candle.get("time"):
                         candles_by_time[str(candle["time"])] = candle
-                cursor = chunk_end
+                cursor = window_end if is_live_tail else chunk_end
         except (BrokerError, httpx.HTTPError, OSError, ValueError, KeyError) as exc:
             detail = (
                 f"HTTP {exc.status}"

@@ -111,9 +111,8 @@ async def test_sleep_backfill_fires_before_expiry_and_formats_delayed_message(tm
     assert len(requests) == 1
     assert requests[0]["granularity"] == "M1"
     assert requests[0]["price"] == "BA"
-    assert "count" not in requests[0]
     assert requests[0]["from"] == iso(last_hb)
-    assert "to" not in requests[0]  # final live-edge chunk omits `to` to avoid clock-skew 400
+    assert "to" not in requests[0] and requests[0]["count"] == "5000"
 
     # Alert triggered atomically with delayed=1 and 10:30 candle values.
     row = store.get_alert(alert["id"])
@@ -263,10 +262,14 @@ async def test_backfill_chunks_4000_minute_slices_and_caps_lookback(tmp_path):
     slices = []
 
     def handler(request):
-        assert "count" not in request.url.params
-        assert request.url.params["granularity"] == "M1"
-        assert request.url.params["price"] == "BA"
-        slices.append((request.url.params["from"], request.url.params.get("to")))
+        params = dict(request.url.params)
+        assert params["granularity"] == "M1"
+        assert params["price"] == "BA"
+        if "to" in params:
+            assert "count" not in params
+        else:
+            assert params["count"] == "5000"
+        slices.append((params["from"], params.get("to"), params.get("count")))
         return httpx.Response(200, json={"candles": []})
 
     respx.get(BASE + "/v3/instruments/EUR_USD/candles").mock(side_effect=handler)
@@ -274,13 +277,14 @@ async def test_backfill_chunks_4000_minute_slices_and_caps_lookback(tmp_path):
 
     assert len(slices) == 3
     capped_start = wake - timedelta(hours=168)
-    assert slices[0] == (iso(capped_start), iso(capped_start + timedelta(minutes=4000)))
+    assert slices[0] == (iso(capped_start), iso(capped_start + timedelta(minutes=4000)), None)
     assert slices[1] == (
         iso(capped_start + timedelta(minutes=4000)),
         iso(capped_start + timedelta(minutes=8000)),
+        None,
     )
-    # Final live-edge chunk omits `to` (None) while intermediate chunks keep `to`.
-    assert slices[2] == (iso(capped_start + timedelta(minutes=8000)), None)
+    # Final live-edge chunk omits `to` and sets count=5000 while bounded chunks keep `to`.
+    assert slices[2] == (iso(capped_start + timedelta(minutes=8000)), None, "5000")
     await rest.close()
     store.close()
 
@@ -543,13 +547,13 @@ async def test_live_edge_chunk_omits_to_while_explicit_end_override_keeps_to(tmp
 
     respx.get(BASE + "/v3/instruments/EUR_USD/candles").mock(side_effect=handler)
 
-    # Live-edge backfill (end_override=None): omits `to` and `count`.
+    # Live-edge backfill (end_override=None): omits `to` and sets count=5000.
     await watcher.backfill_instrument("EUR_USD")
     assert len(captured) == 1
     assert captured[0]["from"] == iso(created)
-    assert "to" not in captured[0] and "count" not in captured[0]
+    assert "to" not in captured[0] and captured[0]["count"] == "5000"
 
-    # Explicit end_override backfill (in-stream jump): keeps `to`.
+    # Explicit end_override backfill (in-stream jump): keeps `to` and omits `count`.
     captured.clear()
     end_explicit = datetime(2026, 1, 1, 11, 5, 0, tzinfo=UTC)
     await watcher.backfill_instrument(
@@ -558,5 +562,75 @@ async def test_live_edge_chunk_omits_to_while_explicit_end_override_keeps_to(tmp
     assert len(captured) == 1
     assert captured[0]["from"] == iso(wake)
     assert captured[0]["to"] == iso(end_explicit)
+    assert "count" not in captured[0]
     await rest.close()
     store.close()
+
+
+async def test_overnight_10h_and_near_boundary_live_tail_use_count_5000_without_to(tmp_path):
+    """P1 regression: an overnight 10h (600-minute) sleep exceeds OANDA's default count=500
+    (8h 20m), so live-edge requests must pass count=5000 (without `to`) to avoid silent
+    truncation; windows ending within 60s of the 4000-minute slice boundary also collapse
+    into a single live-tail call so no intermediate `to` sits near local `now`."""
+    start = datetime(2026, 1, 1, 22, 0, 0, tzinfo=UTC)
+    wake_10h = start + timedelta(hours=10)  # 600 minutes > OANDA default 500!
+    watcher, store, rest, _http, _clock = make_watcher(tmp_path, now_dt=wake_10h)
+    alert = store.add_alert("EUR_USD", "above", "1.1000")
+    store.db.execute("UPDATE alerts SET created_at = ? WHERE id = ?", (iso(start), alert["id"]))
+    store.set_meta("pricing_last_seen", json.dumps({"EUR_USD": iso(start)}))
+
+    captured = []
+
+    def handler(request):
+        params = dict(request.url.params)
+        captured.append(params)
+        # Crossing happens at minute 550 (9h 10m into sleep, past OANDA's default 500!).
+        cross_time = iso(start + timedelta(minutes=550))
+        return httpx.Response(
+            200,
+            json={
+                "candles": [
+                    m1_candle(
+                        cross_time,
+                        bid_h="1.1025",
+                        bid_l="1.0990",
+                        ask_h="1.1027",
+                        ask_l="1.0992",
+                    )
+                ]
+            },
+        )
+
+    respx.get(BASE + "/v3/instruments/EUR_USD/candles").mock(side_effect=handler)
+    fired = await watcher.backfill_instrument("EUR_USD")
+    assert fired == [alert["id"]]
+    assert len(captured) == 1
+    assert captured[0] == {
+        "granularity": "M1",
+        "price": "BA",
+        "from": iso(start),
+        "count": "5000",
+    }
+    assert "to" not in captured[0]
+    row = store.get_alert(alert["id"])
+    assert row["status"] == "triggered" and row["delayed"] == 1
+    assert row["trigger_time"] == iso(start + timedelta(minutes=550))
+
+    # Near-boundary window (4000 min + 30s): collapses into ONE live-tail count=5000 call
+    # rather than emitting an intermediate `to` 30s behind local now.
+    captured.clear()
+    wake_boundary = start + timedelta(minutes=4000, seconds=30)
+    watcher2, store2, rest2, _http2, _clock2 = make_watcher(
+        tmp_path / "b2", now_dt=wake_boundary
+    )
+    a2 = store2.add_alert("EUR_USD", "above", "2.0000")
+    store2.db.execute("UPDATE alerts SET created_at = ? WHERE id = ?", (iso(start), a2["id"]))
+    store2.set_meta("pricing_last_seen", json.dumps({"EUR_USD": iso(start)}))
+    await watcher2.backfill_instrument("EUR_USD")
+    assert len(captured) == 1
+    assert "to" not in captured[0] and captured[0]["count"] == "5000"
+
+    await rest.close()
+    await rest2.close()
+    store.close()
+    store2.close()
