@@ -212,10 +212,9 @@ def create_server(settings: Settings | None = None, store_path=None):
     async def list_price_alerts(
         status: Literal["active", "triggered", "cancelled", "expired", "all"] = "active",
     ) -> dict:
-        """Price alerts by status (default active), with trigger bid/ask once fired."""
-        store = event_store()
-        store.expire_alerts()
-        return {"alerts": store.list_alerts(status), "trigger_rule": TRIGGER_RULE}
+        """Price alerts by status (default active), with trigger bid/ask once fired.
+        Strictly read-only; alert expiry is owned by oanda-listener after M1 sleep backfill."""
+        return {"alerts": event_store().list_alerts(status), "trigger_rule": TRIGGER_RULE}
 
     @app.tool(annotations=local_write)
     async def cancel_price_alert(alert_id: int) -> dict:
