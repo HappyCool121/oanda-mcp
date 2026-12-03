@@ -91,6 +91,7 @@ class OrderIntent(Model):
     stop_loss: Exit
     size: Size | None = None
     expires_at: datetime | None = None
+    expires_in_seconds: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def coherent(self):
@@ -102,8 +103,12 @@ class OrderIntent(Model):
             self.take_profit is None or isinstance(self.take_profit, RiskReward)
         ):
             raise ValueError("Risk-reward stop requires a non-risk-reward take profit")
+        if self.expires_at is not None and self.expires_in_seconds is not None:
+            raise ValueError("Specify either expires_at or expires_in_seconds, not both")
         if self.expires_at and (self.expires_at.tzinfo is None or self.order_type == "market"):
             raise ValueError("Expiry must be timezone-aware and only applies to pending orders")
+        if self.expires_in_seconds is not None and self.order_type == "market":
+            raise ValueError("expires_in_seconds only applies to pending orders")
         return self
 
 

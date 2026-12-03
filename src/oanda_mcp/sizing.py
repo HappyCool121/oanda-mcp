@@ -13,11 +13,15 @@ def floor_units(value: Decimal, precision: int):
 
 
 def conversion(quote: dict, spec: InstrumentSpec, account: dict, field: str):
-    currency = spec.name.rsplit("_", 1)[1]
-    if currency == account["currency"]:
+    if "_" not in spec.name:
+        raise SafetyError(f"Invalid instrument name without quote currency: {spec.name}")
+    currency = spec.name.rsplit("_", 1)[1].upper()
+    if not currency:
+        raise SafetyError(f"Invalid instrument name without quote currency: {spec.name}")
+    if currency == account["currency"].upper():
         return Decimal(1)
     for item in quote["home_conversions"]:
-        if item["currency"] == currency:
+        if item.get("currency", "").upper() == currency:
             factor = dec(item[field])
             if factor > 0:
                 return factor
@@ -28,11 +32,16 @@ def conversion(quote: dict, spec: InstrumentSpec, account: dict, field: str):
 
 def risk_budget(size, account, settings: Settings):
     if isinstance(size, RiskSize):
-        if size.currency and size.currency != account["currency"]:
+        if size.currency and size.currency.strip().upper() != account["currency"].upper():
             raise SafetyError("Risk budget currency must equal account currency")
         return size.risk_amount or settings.default_risk_per_trade
     if isinstance(size, PercentNAVSize):
-        return dec(account["NAV"]) * size.percent / 100
+        if account.get("NAV") is None:
+            raise SafetyError("Account NAV must be positive for percent_nav sizing")
+        nav = dec(account["NAV"])
+        if nav <= 0:
+            raise SafetyError("Account NAV must be positive for percent_nav sizing")
+        return nav * size.percent / 100
     return settings.max_risk_per_trade
 
 
@@ -58,18 +67,33 @@ def margin_rate(value):
 
 def validate_limits(units, entry, per_unit, spec, account, quote, settings, budget):
     if units <= 0 or units < spec.minimum_trade_size:
-        raise SafetyError("Size is below instrument minimum or rounds to zero")
-    if units > min(spec.maximum_order_units, settings.max_units):
-        raise SafetyError("Size exceeds instrument maximum or MAX_UNITS")
+        raise SafetyError(
+            f"Size ({units}) is below instrument minimum ({spec.minimum_trade_size}) "
+            "or rounds to zero"
+        )
+    max_allowed_units = min(spec.maximum_order_units, settings.max_units)
+    if units > max_allowed_units:
+        raise SafetyError(
+            f"Size ({units}) exceeds limit ({max_allowed_units}; "
+            f"instrument maximum {spec.maximum_order_units}, MAX_UNITS {settings.max_units})"
+        )
     risk = units * per_unit
     if risk > settings.max_risk_per_trade:
-        raise SafetyError("Risk exceeds MAX_RISK_PER_TRADE")
+        raise SafetyError(
+            f"Modeled risk ({risk}) exceeds MAX_RISK_PER_TRADE ({settings.max_risk_per_trade})"
+        )
     if risk > budget:
-        raise SafetyError("Modeled risk exceeds the confirmed risk budget")
+        raise SafetyError(
+            f"Modeled risk ({risk}) exceeds the confirmed risk budget ({budget})"
+        )
     exposure = units * entry * conversion(quote, spec, account, "positionValue")
     existing = abs(dec(account.get("positionValue", "0")))
-    if exposure + existing > settings.max_exposure:
-        raise SafetyError("Notional plus existing position exposure exceeds MAX_EXPOSURE")
+    total_exposure = exposure + existing
+    if total_exposure > settings.max_exposure:
+        raise SafetyError(
+            f"Notional plus existing position exposure ({total_exposure}) "
+            f"exceeds MAX_EXPOSURE ({settings.max_exposure})"
+        )
     rate = margin_rate(spec.margin_rate)
     if "marginRate" in account:
         rate = max(rate, margin_rate(account["marginRate"]))

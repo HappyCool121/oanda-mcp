@@ -4,12 +4,20 @@
 set -eu
 home_dir="${OANDA_MCP_HOME:-$HOME/.local/share/oanda-mcp}"
 credentials="${OANDA_CREDENTIALS_FILE:-$HOME/.config/oanda-mcp/practice.env}"
+guardrails="${OANDA_CONFIG_FILE:-$HOME/.config/oanda-mcp/guardrails.env}"
 if [ ! -r "$credentials" ]; then
     echo "Missing practice credentials file: $credentials" >&2
     exit 1
 fi
+if [ -e "$guardrails" ] && [ ! -r "$guardrails" ]; then
+    echo "Unreadable guardrails config file: $guardrails" >&2
+    exit 1
+fi
 set -a
 . "$credentials"
+if [ -r "$guardrails" ]; then
+    . "$guardrails"
+fi
 set +a
 : "${OANDA_API_TOKEN:?Missing OANDA_API_TOKEN}"
 : "${OANDA_ACCOUNT_ID:?Missing OANDA_ACCOUNT_ID}"

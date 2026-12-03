@@ -57,7 +57,18 @@ def create_server(settings: Settings | None = None, store_path=None):
             "payload to the user, ask explicit approval, then pass its token to place_order. "
             "Never infer consent or auto-confirm. Obtain explicit user approval before EVERY "
             "modify/cancel/close tool call too. A confirmation token is not proof of "
-            "human identity."
+            "human identity. "
+            "Universal one-tap approval workflow for Orca bots: "
+            "(1) Prefer relative (distance/risk_reward) exits on market orders unless the owner "
+            "specified fixed prices. "
+            "(2) Create an Orca Item containing preview_table plus a fenced JSON block holding "
+            "canonical_intent, reference_price, and default_max_drift_pips, and set "
+            "--status needs-you with Approve and Reject buttons. "
+            "(3) On Approve: verify the item is not already done/canceled, call "
+            "prepare_order(intent=canonical_intent, reference_price=reference_price, "
+            'max_drift_pips=max_drift_pips, approval_item_id="orca-item-<id>"), and immediately '
+            "call place_order(confirmation_token=...); if re-prepare fails "
+            "(drift/guardrail/margin), place nothing and re-ask on the item."
         ),
     )
     read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
@@ -101,6 +112,13 @@ def create_server(settings: Settings | None = None, store_path=None):
         return clean(await service.get_positions(instrument))
 
     @app.tool(annotations=read)
+    async def get_daily_summary(start: str | None = None, end: str | None = None) -> dict:
+        """Session P&L, fills, sanitized account snapshot, open positions, pending orders,
+        and guardrail headroom. Defaults to the current FX session or just-completed 24h
+        session within 3h of rollover; optional ISO start/end override."""
+        return clean(await service.get_daily_summary(start, end))
+
+    @app.tool(annotations=read)
     async def get_transactions(
         since_id: str | None = None,
         start: datetime | None = None,
@@ -115,10 +133,16 @@ def create_server(settings: Settings | None = None, store_path=None):
         )
 
     @app.tool(annotations=read)
-    async def get_trade_history(instrument: str | None = None, count: int = 50) -> dict:
-        """Closed trades, newest first, with realized P&L; optional instrument; count 1-500."""
+    async def get_trade_history(
+        instrument: str | None = None,
+        count: int = 50,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict:
+        """Closed trades, newest first, with realized P&L; optional instrument and start/end
+        ISO timestamp filters; count 1-500."""
         name = (await service.instruments.resolve(instrument))[0].name if instrument else None
-        return clean(await history.get_trade_history(service.client, name, count))
+        return clean(await history.get_trade_history(service.client, name, count, start, end))
 
     @app.tool(
         annotations=local_write,
@@ -126,7 +150,9 @@ def create_server(settings: Settings | None = None, store_path=None):
             "Send real-time OANDA events to an Orca bot, optionally to one chat id from "
             "`orca bot chats`. Filters are optional; omitted means everything. event_kinds: "
             + ", ".join(sorted(EVENT_KINDS))
-            + ". Touches only the local listener database."
+            + ". Note: margin_call covers MARGIN_CALL_ENTER/EXTEND/EXIT; "
+            "margin_closeout covers forced liquidation fills (MARKET_ORDER_MARGIN_CLOSEOUT). "
+            "Touches only the local listener database."
         ),
     )
     async def subscribe_events(
@@ -202,9 +228,23 @@ def create_server(settings: Settings | None = None, store_path=None):
         return read_listener_status(event_store())
 
     @app.tool(annotations=read)
-    async def prepare_order(intent: OrderIntent) -> dict:
-        """Read-only preview; never submits. Show preview and request user approval."""
-        return clean(await service.orders.prepare(intent))
+    async def prepare_order(
+        intent: OrderIntent,
+        reference_price: Decimal | None = None,
+        max_drift_pips: Decimal | None = None,
+        approval_item_id: str | None = None,
+    ) -> dict:
+        """Read-only preview; never submits. Show preview and request user approval.
+        On one-tap Approve, re-prepare with canonical_intent, reference_price,
+        optional max_drift_pips, and approval_item_id before place_order."""
+        return clean(
+            await service.orders.prepare(
+                intent,
+                reference_price=reference_price,
+                max_drift_pips=max_drift_pips,
+                approval_item_id=approval_item_id,
+            )
+        )
 
     @app.tool(annotations=write)
     async def place_order(confirmation_token: str) -> dict:

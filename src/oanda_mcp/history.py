@@ -8,6 +8,7 @@ from .client import OANDAClient
 from .safety import SafetyError, broker_id
 
 MAX_LIMIT = 1000
+MAX_TRADE_HISTORY_PAGES = 10
 
 
 # Transaction fields that describe an account's money or identity. They are never returned.
@@ -124,29 +125,104 @@ async def get_transactions(
     }
 
 
-async def get_trade_history(client: OANDAClient, instrument_name=None, count=50):
+def _parse_timestamp(value, name: str) -> datetime:
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise SafetyError(f"Invalid {name} timestamp")
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            raise SafetyError(f"Invalid {name} timestamp") from None
+    else:
+        raise SafetyError(f"Invalid {name} timestamp")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _format_trade(item: dict) -> dict:
+    units = item.get("initialUnits")
+    return {
+        "trade_id": item.get("id"),
+        "instrument": item.get("instrument"),
+        "units": units,
+        "direction": ("sell" if str(units).startswith("-") else "buy") if units else None,
+        "open_price": item.get("price"),
+        "close_price": item.get("averageClosePrice"),
+        "realized_pl": item.get("realizedPL"),
+        "financing": item.get("financing"),
+        "open_time": item.get("openTime"),
+        "close_time": item.get("closeTime"),
+        "closing_transaction_ids": item.get("closingTransactionIDs", []),
+    }
+
+
+async def get_trade_history(
+    client: OANDAClient,
+    instrument_name=None,
+    count=50,
+    start=None,
+    end=None,
+):
     if not 1 <= int(count) <= 500:
         raise SafetyError("count must be between 1 and 500")
-    params = {"state": "CLOSED", "count": int(count)}
-    if instrument_name:
-        params["instrument"] = instrument_name
-    raw = await client.get("/trades", **params)
-    trades = []
-    for item in raw.get("trades") or []:
-        units = item.get("initialUnits")
-        trades.append(
-            {
-                "trade_id": item.get("id"),
-                "instrument": item.get("instrument"),
-                "units": units,
-                "direction": ("sell" if str(units).startswith("-") else "buy") if units else None,
-                "open_price": item.get("price"),
-                "close_price": item.get("averageClosePrice"),
-                "realized_pl": item.get("realizedPL"),
-                "financing": item.get("financing"),
-                "open_time": item.get("openTime"),
-                "close_time": item.get("closeTime"),
-                "closing_transaction_ids": item.get("closingTransactionIDs", []),
-            }
-        )
-    return {"trades": trades, "count": len(trades)}
+    target_count = int(count)
+    start_dt = _parse_timestamp(start, "start") if start is not None else None
+    end_dt = _parse_timestamp(end, "end") if end is not None else None
+    if start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise SafetyError("start must not be after end")
+
+    filtering = start_dt is not None or end_dt is not None
+    if not filtering:
+        params = {"state": "CLOSED", "count": target_count}
+        if instrument_name:
+            params["instrument"] = instrument_name
+        raw = await client.get("/trades", **params)
+        trades = [_format_trade(item) for item in raw.get("trades") or []]
+        return {"trades": trades, "count": len(trades)}
+
+    page_size = 500
+    before_id = None
+    trades: list[dict] = []
+    seen_ids: set[str] = set()
+    for _ in range(MAX_TRADE_HISTORY_PAGES):
+        params = {"state": "CLOSED", "count": page_size}
+        if instrument_name:
+            params["instrument"] = instrument_name
+        if before_id is not None:
+            params["beforeID"] = before_id
+        raw = await client.get("/trades", **params)
+        batch = raw.get("trades") or []
+        if not batch:
+            break
+        numeric_ids: list[int] = []
+        for item in batch:
+            tid = item.get("id")
+            if tid is not None:
+                tid_str = str(tid)
+                if tid_str in seen_ids:
+                    continue
+                seen_ids.add(tid_str)
+                if tid_str.isdigit():
+                    numeric_ids.append(int(tid_str))
+            close_raw = item.get("closeTime")
+            if close_raw is None:
+                continue
+            close_dt = _parse_timestamp(close_raw, "closeTime")
+            if start_dt is not None and close_dt < start_dt:
+                continue
+            if end_dt is not None and close_dt > end_dt:
+                continue
+            trades.append(_format_trade(item))
+            if len(trades) >= target_count:
+                return {"trades": trades[:target_count], "count": target_count}
+        if len(batch) < page_size or not numeric_ids:
+            break
+        oldest = min(numeric_ids)
+        if before_id is not None and oldest >= int(before_id):
+            break
+        before_id = str(oldest)
+    return {"trades": trades[:target_count], "count": len(trades[:target_count])}

@@ -17,6 +17,7 @@ TOOLS = {
     "get_account",
     "get_orders",
     "get_positions",
+    "get_daily_summary",
     "prepare_order",
     "place_order",
     "modify_order",
@@ -47,8 +48,19 @@ async def test_real_stdio_starts_and_lists_all_tools():
                 assert len(tools) == len(TOOLS)
                 by_name = {tool.name: tool for tool in tools}
                 assert by_name["prepare_order"].annotations.readOnlyHint is True
+                assert by_name["get_daily_summary"].annotations.readOnlyHint is True
                 assert by_name["place_order"].annotations.destructiveHint is True
                 assert "confirmation_token" in by_name["place_order"].inputSchema["required"]
+                prep_schema = by_name["prepare_order"].inputSchema
+                assert prep_schema["required"] == ["intent"]
+                for field in ("reference_price", "max_drift_pips", "approval_item_id"):
+                    assert field in prep_schema["properties"]
+                hist_schema = by_name["get_trade_history"].inputSchema
+                for field in ("start", "end"):
+                    assert field in hist_schema["properties"]
+                sub_desc = by_name["subscribe_events"].description
+                assert "MARGIN_CALL_ENTER/EXTEND/EXIT" in sub_desc
+                assert "MARKET_ORDER_MARGIN_CLOSEOUT" in sub_desc
                 missing = await session.call_tool("place_order", {})
                 assert missing.isError is True
                 bad = await session.call_tool("place_order", {"confirmation_token": "fake"})

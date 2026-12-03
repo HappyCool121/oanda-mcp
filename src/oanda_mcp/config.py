@@ -2,12 +2,53 @@
 
 import json
 import os
+import re
 from decimal import Decimal
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from .models import Granularity
+
+_INSTRUMENT_PATTERN = re.compile(r"[A-Z0-9]+_[A-Z0-9]+")
+_OPTIONAL_ENV_FIELDS = {"allowed_instruments", "max_open_positions", "max_daily_loss"}
+
+
+def _parse_allowed_instruments(value) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if stripped.startswith(("[", "{")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON in ALLOWED_INSTRUMENTS: {error.msg}") from None
+            if not isinstance(parsed, list):
+                raise ValueError("ALLOWED_INSTRUMENTS JSON value must be an array")
+            items = parsed
+        else:
+            items = stripped.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raise ValueError(
+            "ALLOWED_INSTRUMENTS must be a comma-separated string, JSON array, or sequence"
+        )
+    if not items:
+        raise ValueError("ALLOWED_INSTRUMENTS cannot be empty; unset it for unrestricted")
+    normalized: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("ALLOWED_INSTRUMENTS entries must be strings")
+        name = item.strip().upper()
+        if not _INSTRUMENT_PATTERN.fullmatch(name):
+            raise ValueError(f"Invalid canonical OANDA instrument in ALLOWED_INSTRUMENTS: {item!r}")
+        normalized.append(name)
+    return tuple(dict.fromkeys(normalized))
 
 
 class Settings(BaseModel):
@@ -33,6 +74,33 @@ class Settings(BaseModel):
     instrument_aliases: dict[str, str] = Field(
         default_factory=lambda: {"SPX": "SPX500_USD", "EU": "EUR_USD", "GU": "GBP_USD"}
     )
+    allowed_instruments: tuple[str, ...] | None = None
+    max_open_positions: int | None = Field(default=None, ge=1)
+    max_open_positions_include_pending: bool = True
+    max_daily_loss: Decimal | None = Field(default=None, gt=0)
+    daily_loss_reset_tz: str = "America/New_York"
+    daily_loss_reset_hour: int = Field(default=17, ge=0, le=23)
+    daily_loss_mode: Literal["realized", "realized_plus_unrealized_drawdown", "net_daily"] = (
+        "realized_plus_unrealized_drawdown"
+    )
+    daily_loss_include_prospective: bool = False
+    approval_max_drift_pips: Decimal = Field(default=Decimal("25"), ge=0)
+
+    @field_validator("allowed_instruments", mode="before")
+    @classmethod
+    def validate_allowed_instruments(cls, value):
+        return _parse_allowed_instruments(value)
+
+    @field_validator("daily_loss_reset_tz")
+    @classmethod
+    def validate_daily_loss_reset_tz(cls, value: str) -> str:
+        if not value or not value.strip():
+            raise ValueError("DAILY_LOSS_RESET_TZ must be a valid IANA timezone")
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            raise ValueError(f"Invalid timezone for DAILY_LOSS_RESET_TZ: {value!r}") from None
+        return value
 
     @model_validator(mode="after")
     def check_limits(self):
@@ -58,7 +126,11 @@ class Settings(BaseModel):
         for field in cls.model_fields:
             key = names.get(field, field.upper())
             if key in os.environ:
-                data[field] = os.environ[key]
+                raw = os.environ[key]
+                if field in _OPTIONAL_ENV_FIELDS and raw.strip() == "":
+                    data[field] = None
+                else:
+                    data[field] = raw
         if "instrument_aliases" in data:
             data["instrument_aliases"] = json.loads(data["instrument_aliases"])
         return cls.model_validate(data)

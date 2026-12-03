@@ -13,11 +13,25 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from .client import RECONCILE, OANDAClient, UnknownMutation
 from .instruments import Instruments
-from .models import Absolute, Distance, OrderIntent, RiskReward, Size
+from .models import Absolute, OrderIntent, Size
 from .outcomes import execution_result
+from .pnl import compute_daily_loss, fetch_period_pnl, format_rfc3339, trading_day_start
 from .pricing import dec, price, reference, require_fresh, round_price, timestamp
 from .safety import SafetyError, mutation_allowed
 from .sizing import calculate_size, conversion, risk_budget, validate_limits
+
+ENTRY_ORDER_TYPES = frozenset({"LIMIT", "STOP", "MARKET_IF_TOUCHED"})
+
+CONFIRMATION_REQUIRED = (
+    "Show the preview table and obtain explicit user approval before place_order. "
+    "For Orca one-tap approval: create an Orca Item with preview_table plus a fenced JSON "
+    "block containing canonical_intent, reference_price, and default_max_drift_pips, and "
+    "set --status needs-you with Approve and Reject buttons. On Approve, verify the item "
+    "is not already done/canceled, call prepare_order(intent=canonical_intent, "
+    "reference_price=reference_price, max_drift_pips=max_drift_pips, "
+    'approval_item_id="orca-item-<id>") and immediately call place_order(confirmation_token=...); '
+    "if re-prepare fails (drift, guardrail, or margin), place nothing and re-ask on the item."
+)
 
 
 def resolve_exits(intent: OrderIntent, entry: Decimal, precision: int):
@@ -26,15 +40,15 @@ def resolve_exits(intent: OrderIntent, entry: Decimal, precision: int):
     def ordinary(exit_, protective):
         if isinstance(exit_, Absolute):
             return exit_.price
-        if isinstance(exit_, Distance):
+        if exit_ is not None and exit_.kind == "distance":
             return entry + (-sign if protective else sign) * exit_.value
         return None
 
     stop = ordinary(intent.stop_loss, True)
     take = ordinary(intent.take_profit, False)
-    if isinstance(intent.take_profit, RiskReward):
+    if intent.take_profit is not None and intent.take_profit.kind == "risk_reward":
         take = entry + sign * abs(entry - stop) * intent.take_profit.ratio
-    if isinstance(intent.stop_loss, RiskReward):
+    if intent.stop_loss.kind == "risk_reward":
         stop = entry - sign * abs(take - entry) / intent.stop_loss.ratio
     stop = round_price(stop, precision)
     take = round_price(take, precision) if take is not None else None
@@ -99,6 +113,97 @@ def pending_time_in_force(order):
     return order.get("timeInForce", "GTD" if order.get("gtdTime") else "GTC")
 
 
+def extract_open_instruments(open_positions: list[dict]) -> set[str]:
+    result: set[str] = set()
+    for row in open_positions:
+        if not isinstance(row, dict):
+            raise SafetyError("Malformed broker /openPositions entry")
+        instrument = row.get("instrument")
+        long_side = row.get("long")
+        short_side = row.get("short")
+        if (
+            not isinstance(instrument, str)
+            or not instrument
+            or not isinstance(long_side, dict)
+            or not isinstance(short_side, dict)
+        ):
+            raise SafetyError("Malformed broker /openPositions entry")
+        try:
+            long_units = dec(long_side["units"])
+            short_units = dec(short_side["units"])
+        except (KeyError, ArithmeticError, SafetyError):
+            raise SafetyError("Malformed broker /openPositions units") from None
+        if long_units != 0 or short_units != 0:
+            result.add(instrument)
+    return result
+
+
+def extract_pending_entry_instruments(
+    pending_orders: list[dict], exclude_order_id: str | None = None
+) -> set[str]:
+    result: set[str] = set()
+    for order in pending_orders:
+        if not isinstance(order, dict):
+            raise SafetyError("Malformed broker /pendingOrders entry")
+        if order.get("type") not in ENTRY_ORDER_TYPES:
+            continue
+        if exclude_order_id is not None and order.get("id") == exclude_order_id:
+            continue
+        instrument = order.get("instrument")
+        if not isinstance(instrument, str) or not instrument:
+            raise SafetyError("Malformed pending entry order missing instrument")
+        result.add(instrument)
+    return result
+
+
+def _repricing_mode(intent: OrderIntent) -> str:
+    exits = [intent.stop_loss]
+    if intent.take_profit is not None:
+        exits.append(intent.take_profit)
+    if all(isinstance(item, Absolute) for item in exits):
+        return "fixed_exits"
+    if all(not isinstance(item, Absolute) for item in exits):
+        return "relative_exits"
+    return "mixed"
+
+
+def _validate_approval_item_id(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise SafetyError("approval_item_id must be a string")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise SafetyError(
+            "approval_item_id must be a non-empty string without control characters (max 128 chars)"
+        )
+    return cleaned
+
+
+def _validate_reference_price(value) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        parsed = dec(value)
+    except (ArithmeticError, SafetyError):
+        raise SafetyError("reference_price must be a positive finite number") from None
+    if parsed <= 0:
+        raise SafetyError("reference_price must be a positive finite number")
+    return parsed
+
+
+def _validate_max_drift_pips(value) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        parsed = dec(value)
+    except (ArithmeticError, SafetyError):
+        raise SafetyError("max_drift_pips must be a non-negative finite number") from None
+    if parsed < 0:
+        raise SafetyError("max_drift_pips must be >= 0")
+    return parsed
+
+
 @dataclass
 class Prepared:
     payload: dict
@@ -106,6 +211,7 @@ class Prepared:
     expires_at: datetime
     size: Size | None
     used: bool = False
+    approval_item_id: str | None = None
 
 
 class Orders:
@@ -117,6 +223,7 @@ class Orders:
         self.tokens: dict[str, Prepared] = {}
         self.recent: dict[tuple, datetime] = {}
         self.unresolved: set[tuple] = set()
+        self.placed_approval_ids: set[str] = set()
         self.lock = asyncio.Lock()
 
     def prune(self):
@@ -139,7 +246,10 @@ class Orders:
         if key in self.recent:
             raise SafetyError("Duplicate logical order within duplicate window")
         raw = await self.client.get("/pendingOrders")
-        for order in raw.get("orders", []):
+        orders = raw.get("orders", [])
+        if not isinstance(orders, list):
+            raise SafetyError("Malformed broker /pendingOrders response")
+        for order in orders:
             if order.get("id") == exclude_id or order.get("instrument") != instrument:
                 continue
             if not order.get("units") or not order.get("price"):
@@ -149,6 +259,7 @@ class Orders:
                 raise SafetyError(
                     "Duplicate live pending order for instrument, direction and price"
                 )
+        return orders
 
     def require_resolved(self, scope):
         if scope in self.unresolved:
@@ -167,14 +278,17 @@ class Orders:
         if result["reconciliation_required"]:
             self.unresolved.add(scope)
 
-    async def position_effect(self, order, account_snapshot):
+    async def _position_effect(self, order, account_snapshot):
         raw = await self.client.get("/openPositions")
         account_version = account_snapshot.get("lastTransactionID")
         position_version = raw.get("lastTransactionID")
         if account_version and position_version and account_version != position_version:
             raise SafetyError("Account changed during preflight; prepare again")
+        positions = raw.get("positions")
+        if not isinstance(positions, list):
+            raise SafetyError("Malformed broker /openPositions response")
         position = next(
-            (row for row in raw["positions"] if row["instrument"] == order["instrument"]), None
+            (row for row in positions if row["instrument"] == order["instrument"]), None
         )
         sides = {}
         for side in ("long", "short"):
@@ -196,7 +310,7 @@ class Orders:
         if policy not in {"OPEN_ONLY", "REDUCE_FIRST", "REDUCE_ONLY"}:
             raise SafetyError("Unsupported position fill policy")
         reduction = 0 if policy == "OPEN_ONLY" else min(abs(units), opposite)
-        return {
+        effect = {
             "hedging_enabled": mode,
             "position_fill": order["positionFill"],
             "effective_position_fill": policy
@@ -209,16 +323,165 @@ class Orders:
                 "On-fill exits apply to newly opened trades only. Exposure may change before fill."
             ),
         }
+        return effect, positions
 
-    async def build(self, intent: OrderIntent, original=None):
+    async def position_effect(self, order, account_snapshot):
+        effect, _ = await self._position_effect(order, account_snapshot)
+        return effect
+
+    async def _enforce_guardrails(
+        self,
+        *,
+        spec,
+        order_type: str,
+        effect: dict,
+        open_positions: list[dict],
+        pending_orders: list[dict] | None,
+        account: dict,
+        modeled_stop_risk: Decimal,
+        exclude_order_id: str | None,
+    ) -> dict:
+        settings = self.settings
+        is_pure_reducing = order_type == "market" and effect["estimated_units_opened"] == 0
+        summary = {
+            "allowed_instruments": (
+                list(settings.allowed_instruments)
+                if settings.allowed_instruments is not None
+                else None
+            ),
+            "max_open_positions": settings.max_open_positions,
+            "max_open_positions_include_pending": settings.max_open_positions_include_pending,
+            "max_daily_loss": settings.max_daily_loss,
+            "daily_loss_mode": settings.daily_loss_mode,
+            "daily_loss_include_prospective": settings.daily_loss_include_prospective,
+            "bypassed_pure_reducing": is_pure_reducing,
+        }
+        if is_pure_reducing:
+            return summary
+
+        # 1. Allowed instruments allowlist
+        if settings.allowed_instruments is not None and (
+            spec.name not in settings.allowed_instruments
+        ):
+            raise SafetyError(
+                f"Instrument {spec.name} is not in ALLOWED_INSTRUMENTS "
+                f"({', '.join(settings.allowed_instruments)})"
+            )
+
+        # 2. Max open positions (reusing /openPositions and /pendingOrders)
+        if settings.max_open_positions is not None:
+            open_instruments = extract_open_instruments(open_positions)
+            reported_open = account.get("openPositionCount")
+            if reported_open is not None:
+                if isinstance(reported_open, bool):
+                    raise SafetyError("Invalid broker openPositionCount; refusing unsafe trade")
+                try:
+                    reported_count = int(reported_open)
+                except (TypeError, ValueError):
+                    raise SafetyError(
+                        "Invalid broker openPositionCount; refusing unsafe trade"
+                    ) from None
+                if reported_count > len(open_instruments):
+                    raise SafetyError(
+                        f"Broker summary reports {reported_count} open positions but "
+                        f"/openPositions returned {len(open_instruments)}; refusing unsafe trade"
+                    )
+            if spec.name not in open_instruments:
+                pending_entry_instruments: set[str] = set()
+                if settings.max_open_positions_include_pending:
+                    if pending_orders is None:
+                        raw_pending = await self.client.get("/pendingOrders")
+                        pending_orders = raw_pending.get("orders", [])
+                        if not isinstance(pending_orders, list):
+                            raise SafetyError("Malformed broker /pendingOrders response")
+                    pending_entry_instruments = extract_pending_entry_instruments(
+                        pending_orders, exclude_order_id=exclude_order_id
+                    )
+                projected = open_instruments | pending_entry_instruments | {spec.name}
+                if len(projected) > settings.max_open_positions:
+                    pending_only = len(pending_entry_instruments - open_instruments)
+                    raise SafetyError(
+                        f"MAX_OPEN_POSITIONS ({settings.max_open_positions}) would be exceeded: "
+                        f"{len(open_instruments)} open + {pending_only} pending-only instruments, "
+                        f"adding {spec.name} makes {len(projected)}"
+                    )
+
+        # 3. Max daily loss (transaction-based, never account["pl"])
+        if settings.max_daily_loss is not None:
+            now = self.clock()
+            start_utc = trading_day_start(
+                now, settings.daily_loss_reset_tz, settings.daily_loss_reset_hour
+            )
+            pnl = await fetch_period_pnl(self.client, start_utc, now, fail_on_truncation=True)
+            raw_unrealized = account.get("unrealizedPL")
+            if raw_unrealized is None:
+                if settings.daily_loss_mode == "realized":
+                    unrealized_pl = Decimal("0")
+                else:
+                    raise SafetyError("Account unrealizedPL unavailable for daily loss check")
+            else:
+                try:
+                    unrealized_pl = dec(raw_unrealized)
+                except (ArithmeticError, SafetyError):
+                    raise SafetyError("Invalid account unrealizedPL for daily loss check") from None
+            daily_loss = compute_daily_loss(
+                pnl["net_realized_pl"], unrealized_pl, settings.daily_loss_mode
+            )
+            currency = account.get("currency", "")
+            if daily_loss >= settings.max_daily_loss:
+                raise SafetyError(
+                    f"Daily loss ({daily_loss} {currency}) reached MAX_DAILY_LOSS "
+                    f"({settings.max_daily_loss} {currency}; mode={settings.daily_loss_mode})"
+                )
+            if settings.daily_loss_include_prospective and (
+                daily_loss + modeled_stop_risk > settings.max_daily_loss
+            ):
+                projected_loss = daily_loss + modeled_stop_risk
+                raise SafetyError(
+                    f"Daily loss ({daily_loss} {currency}) plus prospective stop risk "
+                    f"({modeled_stop_risk} {currency}) = {projected_loss} {currency} "
+                    f"exceeds MAX_DAILY_LOSS ({settings.max_daily_loss} {currency})"
+                )
+            summary.update(
+                {
+                    "daily_loss_used": daily_loss,
+                    "daily_loss_remaining": max(Decimal("0"), settings.max_daily_loss - daily_loss),
+                    "daily_loss_window_start": format_rfc3339(start_utc),
+                }
+            )
+
+        return summary
+
+    async def _build(
+        self,
+        intent: OrderIntent,
+        original=None,
+        *,
+        reference_price: Decimal | None = None,
+        max_drift_pips: Decimal | None = None,
+    ):
         spec, alias_note = await self.instruments.resolve(intent.instrument)
         quote = await price(self.client, spec, self.clock())
         require_fresh(quote)
+        exec_price = quote["ask"] if intent.direction == "buy" else quote["bid"]
+        if reference_price is not None:
+            pip_size = Decimal(1).scaleb(spec.pip_location)
+            move_pips = abs(exec_price - reference_price) / pip_size
+            limit = (
+                max_drift_pips
+                if max_drift_pips is not None
+                else self.settings.approval_max_drift_pips
+            )
+            if move_pips > limit:
+                raise SafetyError(
+                    f"Price drifted {move_pips:f} pips from reference_price {reference_price} "
+                    f"to current {exec_price} (limit {limit} pips); obtain fresh confirmation"
+                )
         account_snapshot = await self.client.get("/summary")
         account = account_snapshot["account"]
         reference_used = {"kind": "executable_quote", "timestamp": quote["timestamp"]}
         if intent.order_type == "market":
-            entry = quote["ask"] if intent.direction == "buy" else quote["bid"]
+            entry = exec_price
         elif isinstance(intent.entry, Absolute):
             entry = round_price(intent.entry.price, spec.display_precision)
             reference_used = {"kind": "absolute", "raw_price": intent.entry.price}
@@ -246,14 +509,23 @@ class Orders:
             order["priceBound"] = str(bound)
         else:
             order["price"] = str(entry)
-            if original and intent.expires_at is None:
+            if original and intent.expires_at is None and intent.expires_in_seconds is None:
                 order["timeInForce"] = pending_time_in_force(original)
                 if order["timeInForce"] == "GTD" and original.get("gtdTime"):
                     order["gtdTime"] = original["gtdTime"]
             else:
-                expiry = intent.expires_at or self.clock() + timedelta(
-                    seconds=self.settings.default_order_expiry
-                )
+                if intent.expires_at is not None:
+                    expiry = intent.expires_at
+                else:
+                    seconds = (
+                        intent.expires_in_seconds
+                        if intent.expires_in_seconds is not None
+                        else self.settings.default_order_expiry
+                    )
+                    try:
+                        expiry = self.clock() + timedelta(seconds=seconds)
+                    except OverflowError:
+                        raise SafetyError("Invalid pending order expiry duration") from None
                 order["gtdTime"] = expiry.isoformat()
             if order["timeInForce"] not in {"GTC", "GFD", "GTD"}:
                 raise SafetyError("Unsupported pending order time-in-force")
@@ -284,13 +556,26 @@ class Orders:
         if original and units != abs(dec(original["units"])):
             raise SafetyError("Replacement quantity cannot be represented at instrument precision")
         order["units"] = str(sign * units)
-        await self.duplicate(
-            spec.name, intent.direction, entry, original["id"] if original else None
+        exclude_id = original["id"] if original else None
+        pending_orders = await self.duplicate(spec.name, intent.direction, entry, exclude_id)
+        effect, open_positions = await self._position_effect(order, account_snapshot)
+        modeled_stop_risk = units * worst_loss
+        guardrails = await self._enforce_guardrails(
+            spec=spec,
+            order_type=intent.order_type,
+            effect=effect,
+            open_positions=open_positions,
+            pending_orders=pending_orders,
+            account=account,
+            modeled_stop_risk=modeled_stop_risk,
+            exclude_order_id=exclude_id,
         )
-        effect = await self.position_effect(order, account_snapshot)
         require_fresh(quote, self.clock(), self.settings.stale_data_seconds)
         require_valid_expiry(order, self.clock())
         rr = abs(take - entry) / abs(entry - stop) if take is not None else None
+        raw_nav = account.get("NAV")
+        nav = dec(raw_nav) if raw_nav is not None else Decimal("0")
+        modeled_risk_pct_nav = round_price(modeled_stop_risk / nav * 100, 2) if nav > 0 else None
         preview = {
             "instrument": spec.name,
             "alias_note": alias_note,
@@ -303,37 +588,71 @@ class Orders:
             "quantity": units,
             "risk_amount": units * abs(entry - stop) * loss,
             "modeled_adverse_entry": risk_entry,
-            "modeled_stop_risk": units * worst_loss,
+            "modeled_stop_risk": modeled_stop_risk,
+            "modeled_risk_pct_nav": modeled_risk_pct_nav,
             "modeled_notional_entry": notional_entry,
             "modeled_notional": notional,
             "modeled_margin": margin,
             "risk_budget": budget,
             "position_effect": effect,
+            "guardrails": guardrails,
             "currency": account["currency"],
             "risk_reward": rr,
-            "market_price_at_prepare": quote["ask"] if intent.direction == "buy" else quote["bid"],
+            "market_price_at_prepare": exec_price,
             "status": "preflight validated" if original else "awaiting confirmation",
         }
-        return {"order": order}, preview
+        return {"order": order}, preview, spec
 
-    async def prepare(self, intent: OrderIntent):
+    async def build(self, intent: OrderIntent, original=None):
+        payload, preview, _ = await self._build(intent, original=original)
+        return payload, preview
+
+    async def prepare(
+        self,
+        intent: OrderIntent,
+        reference_price: Decimal | str | None = None,
+        max_drift_pips: Decimal | str | None = None,
+        approval_item_id: str | None = None,
+    ):
         # Preparation is read-only even with the kill switch engaged.
+        ref_price = _validate_reference_price(reference_price)
+        max_drift = _validate_max_drift_pips(max_drift_pips)
+        item_id = _validate_approval_item_id(approval_item_id)
+        if item_id and item_id in self.placed_approval_ids:
+            raise SafetyError(
+                f"Approval item {item_id} was already submitted; refusing duplicate"
+            )
         intent = intent.model_copy(deep=True)
-        payload, preview = await self.build(intent)
-        token = secrets.token_urlsafe(32)
-        expiry = self.clock() + timedelta(seconds=self.settings.confirmation_ttl_seconds)
-        self.tokens[token] = Prepared(
-            copy.deepcopy(payload), copy.deepcopy(preview), expiry, intent.size
+        payload, preview, spec = await self._build(
+            intent, reference_price=ref_price, max_drift_pips=max_drift
         )
+        prepared_at = self.clock()
+        token = secrets.token_urlsafe(32)
+        expiry = prepared_at + timedelta(seconds=self.settings.confirmation_ttl_seconds)
+        self.tokens[token] = Prepared(
+            copy.deepcopy(payload),
+            copy.deepcopy(preview),
+            expiry,
+            intent.size,
+            approval_item_id=item_id,
+        )
+        canonical = intent.model_copy(update={"instrument": spec.name})
+        canonical_intent = canonical.model_dump(mode="json", exclude_none=True)
+        approval_context = {
+            "prepared_at": prepared_at.isoformat(),
+            "reference_price": str(preview["market_price_at_prepare"]),
+            "default_max_drift_pips": str(self.settings.approval_max_drift_pips),
+            "repricing_mode": _repricing_mode(intent),
+        }
         return {
             "preview": preview,
             "preview_table": preview_table(preview),
             "order_request": payload,
+            "canonical_intent": canonical_intent,
+            "approval_context": approval_context,
             "confirmation_token": token,
             "expires_at": expiry.isoformat(),
-            "confirmation_required": (
-                "Show the preview and obtain explicit user approval before place_order"
-            ),
+            "confirmation_required": CONFIRMATION_REQUIRED,
         }
 
     async def place(self, confirmation_token: str):
@@ -349,6 +668,11 @@ class Orders:
                 raise SafetyError("Expired confirmation token; prepare a new order")
             # Any attempt with a valid token consumes it, including failed revalidation.
             prepared.used = True
+            if prepared.approval_item_id and prepared.approval_item_id in self.placed_approval_ids:
+                raise SafetyError(
+                    f"Approval item {prepared.approval_item_id} was already submitted; "
+                    "refusing duplicate"
+                )
             preview, payload = prepared.preview, prepared.payload
             spec, _ = await self.instruments.resolve(preview["instrument"])
             quote = await price(self.client, spec, self.clock())
@@ -394,10 +718,22 @@ class Orders:
                 self.settings,
                 budget,
             )
-            await self.duplicate(preview["instrument"], preview["direction"], preview["entry"])
-            effect = await self.position_effect(order, account_snapshot)
+            pending_orders = await self.duplicate(
+                preview["instrument"], preview["direction"], preview["entry"]
+            )
+            effect, open_positions = await self._position_effect(order, account_snapshot)
             if effect != preview["position_effect"]:
                 raise SafetyError("Position exposure or hedging mode changed; prepare again")
+            await self._enforce_guardrails(
+                spec=spec,
+                order_type=preview["order_type"],
+                effect=effect,
+                open_positions=open_positions,
+                pending_orders=pending_orders,
+                account=account,
+                modeled_stop_risk=preview["quantity"] * per_unit,
+                exclude_order_id=None,
+            )
             if prepared.expires_at <= self.clock():
                 raise SafetyError("Expired confirmation token during revalidation; prepare again")
             require_fresh(quote, self.clock(), self.settings.stale_data_seconds)
@@ -407,6 +743,8 @@ class Orders:
             self.recent[key] = self.clock() + timedelta(
                 seconds=self.settings.duplicate_window_seconds
             )
+            if prepared.approval_item_id:
+                self.placed_approval_ids.add(prepared.approval_item_id)
             scope = ("entry", spec.name)
             async with self.write_guard(scope):
                 raw = await self.client.mutate("POST", "/orders", payload)
@@ -426,9 +764,11 @@ def preview_table(preview: dict):
             "take_profit",
             "stop_loss",
             "quantity",
+            "risk_budget",
             "risk_amount",
             "modeled_adverse_entry",
             "modeled_stop_risk",
+            "modeled_risk_pct_nav",
             "modeled_notional",
             "modeled_margin",
             "currency",
