@@ -1,5 +1,6 @@
 """Listener settings from the environment. Loading performs no network or file activity."""
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -39,6 +40,16 @@ def valid_chat(chat_id: str | None) -> str | None:
     return chat_id
 
 
+def _positive_float(name: str, default: float | None) -> float | None:
+    raw = os.environ.get(name)
+    if raw in (None, ""):
+        return default
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return value
+
+
 @dataclass(frozen=True)
 class ListenerConfig:
     db_path: Path = field(default_factory=default_db_path)
@@ -53,6 +64,9 @@ class ListenerConfig:
     delayed_after_seconds: float = 60.0
     delivery_timeout: float = 30.0
     max_outbox: int = 5000
+    max_alert_outbox: int = 200
+    alert_outbox_ttl_hours: float | None = None
+    alert_backfill_max_hours: float = 168.0
     replay_page: int = 500  # transactions per idrange page
     staging_limit: int = 2000  # stream rows held in memory before reconnecting
     gap_retry_seconds: float = 60.0
@@ -71,4 +85,11 @@ class ListenerConfig:
             default_bot=valid_bot(os.environ.get("OANDA_EVENTS_DEFAULT_BOT") or DEFAULT_BOT),
             default_chat=valid_chat(os.environ.get("OANDA_EVENTS_DEFAULT_CHAT", DEFAULT_CHAT)),
             max_outbox=max(10, int(os.environ.get("OANDA_LISTENER_MAX_OUTBOX") or 5000)),
+            max_alert_outbox=max(
+                10, int(os.environ.get("OANDA_LISTENER_MAX_ALERT_OUTBOX") or 200)
+            ),
+            alert_outbox_ttl_hours=_positive_float("OANDA_LISTENER_ALERT_OUTBOX_TTL_HOURS", None),
+            alert_backfill_max_hours=_positive_float(
+                "OANDA_LISTENER_ALERT_BACKFILL_MAX_HOURS", 168.0
+            ),
         )

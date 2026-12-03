@@ -149,6 +149,21 @@ def conditions(store: Store, now: datetime) -> list[tuple[str, str, str]]:
                 f"replay failing for over {minutes} ({store.get_meta('replay_error')})",
             )
         )
+
+    dropped_alerts = _int(store.get_meta("dropped_alert_messages")) or 0
+    if dropped_alerts > 0:
+        last_drop = store.get_meta("last_alert_drop_at")
+        # Keyed on (count, last_drop) so check-stale alerts once when drops happen and
+        # stays quiet afterwards unless additional alerts are dropped later.
+        found.append(
+            (
+                "alert_drops",
+                f"{dropped_alerts}:{last_drop or ''}",
+                f"{dropped_alerts} queued price alert message(s) dropped "
+                f"(alert outbox cap {store.max_alert_outbox}; "
+                f"last drop {last_drop or 'unknown'})",
+            )
+        )
     return found
 
 
@@ -167,7 +182,12 @@ def listener_status(store: Store, now: datetime | None = None) -> dict:
         "last_transaction_id": meta["last_transaction_id"],
         "oanda_last_transaction_id": meta["oanda_last_transaction_id"],
         "queued_messages": store.queued_count(),
+        "queued_tx_messages": store.queued_tx_count(),
+        "queued_alert_messages": store.queued_alert_count(),
         "outbox_capacity": store.max_outbox,
+        "alert_outbox_capacity": store.max_alert_outbox,
+        "dropped_alert_messages": _int(meta["dropped_alert_messages"]) or 0,
+        "last_alert_drop_at": meta["last_alert_drop_at"],
         "backpressure_since": store.get_meta("backpressure_since"),
         "backlog_by_recipient": store.backlog(),
         "oldest_queued_message": store.oldest_queued(),
@@ -180,6 +200,7 @@ def listener_status(store: Store, now: datetime | None = None) -> dict:
         "pricing_state": meta["pricing_state"],
         "pricing_instruments": meta["pricing_instruments"] or "",
         "last_pricing_heartbeat_at": meta["last_pricing_heartbeat_at"],
+        "pricing_backfill_error": meta["pricing_backfill_error"],
         "subscriptions": len(store.list_subscriptions()),
         "listener_started_at": meta["listener_started_at"],
         "listener_process_alive": _process_alive(meta["listener_pid"]),
@@ -202,21 +223,26 @@ STATUS_KEYS = (
     "pricing_state",
     "pricing_instruments",
     "last_pricing_heartbeat_at",
+    "pricing_backfill_error",
+    "dropped_alert_messages",
+    "last_alert_drop_at",
     "listener_started_at",
     "listener_pid",
     "replay_error",
 )
 
-CONDITIONS = ("heartbeat", "gap", "lag", "backlog", "pricing", "replay")
+CONDITIONS = ("heartbeat", "gap", "lag", "backlog", "pricing", "replay", "alert_drops")
 
 
 def check_stale(store: Store, now: datetime | None = None) -> tuple[int, str]:
     """Exit 0 ONLY when some condition needs attention for the first time in its outage.
 
     Conditions: heartbeat silence (market hours only), an open transaction gap, a cursor
-    stuck behind OANDA, an undelivered outbox backlog, and failing replay. Each claims its
-    own outage key atomically, so concurrent checks report it once; a condition that
-    clears re-arms.
+    stuck behind OANDA, an undelivered outbox backlog, a silent pricing stream while
+    alerts are active, failing replay, and dropped price alerts (`alert_drops`, keyed on
+    the monotonic drop count + timestamp so each drop burst alerts once without spamming).
+    Each claims its own outage key atomically, so concurrent checks report it once; a
+    condition that clears re-arms.
     """
     now = now or datetime.now(UTC)
     active = conditions(store, now)

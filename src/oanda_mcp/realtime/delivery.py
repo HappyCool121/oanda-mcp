@@ -173,9 +173,26 @@ class OrcaDelivery:
         return DeliveryResult(False, f"exit {code}: {last}", True)
 
 
-async def deliver_due(store: Store, delivery, now=None, clock=time.time, per_recipient=20) -> dict:
-    """One pass: each recipient's oldest due message, then its next, up to per_recipient.
-    A failure stops only that recipient (order kept); nothing is ever dropped."""
+async def deliver_due(
+    store: Store,
+    delivery,
+    now=None,
+    clock=time.time,
+    per_recipient=20,
+    alert_ttl_hours: float | None = None,
+) -> dict:
+    """One pass: deliver due heads in strict priority order (Priority 0 across all
+    recipients before Priority 1 before Priority 2), preserving chronological order within
+    each priority tier per recipient, up to per_recipient per recipient. A failure stops
+    only that recipient for this pass; optional alert TTL prunes stale queued price alerts."""
+    ttl = (
+        alert_ttl_hours
+        if alert_ttl_hours is not None
+        else getattr(getattr(delivery, "config", None), "alert_outbox_ttl_hours", None)
+    )
+    if ttl is not None:
+        now_sec = clock() if now is None else now
+        store.prune_expired_alert_outbox(ttl, now_ms_value=int(now_sec * 1000))
     sent = failed = ambiguous = 0
     done: set = set()
     counts: dict = {}
@@ -187,7 +204,9 @@ async def deliver_due(store: Store, delivery, now=None, clock=time.time, per_rec
         ]
         if not heads:
             break
-        for message in heads:
+        top_priority = heads[0]["priority"]
+        tier = [row for row in heads if row["priority"] == top_priority]
+        for message in tier:
             key = (message["bot"], message["chat_id"])
             try:
                 result = await delivery.send(

@@ -9,12 +9,15 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
-FORWARDED = {
-    "ORDER_FILL",
-    "ORDER_CANCEL",
+MARGIN_CALL_TYPES = {
     "MARGIN_CALL_ENTER",
     "MARGIN_CALL_EXTEND",
     "MARGIN_CALL_EXIT",
+}
+FORWARDED = {
+    "ORDER_FILL",
+    "ORDER_CANCEL",
+    *MARGIN_CALL_TYPES,
 }
 # Order-creating transactions are not forwarded, but they tell us which trade and
 # instrument an order belongs to, so a later cancel can be described and grouped.
@@ -86,13 +89,21 @@ def parse_time(value: str | None) -> datetime | None:
         return None
     try:
         # OANDA RFC3339 has nanoseconds; Python accepts at most microseconds.
-        head, _, rest = value.partition(".")
-        if rest:
-            digits = rest.rstrip("Z")[:6]
-            value = f"{head}.{digits}+00:00"
+        text = value.strip()
+        if text.endswith(("Z", "z")):
+            body, tz = text[:-1], "+00:00"
         else:
-            value = value.replace("Z", "+00:00")
-        return datetime.fromisoformat(value)
+            body, tz = text, ""
+            for sign in ("+", "-"):
+                pos = text.rfind(sign)
+                if pos > 10:
+                    body, tz = text[:pos], text[pos:]
+                    break
+        head, dot, frac = body.partition(".")
+        if dot:
+            body = f"{head}.{frac[:6]}"
+        parsed = datetime.fromisoformat(body + tz)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -196,7 +207,12 @@ class Group:
 
     def matches(self, event: Event) -> bool:
         """Same OANDA batch (unless both sides name disjoint trades), or the same trade
-        within `window` seconds of BROKER event time (not local processing time)."""
+        within `window` seconds of BROKER event time (not local processing time).
+        Margin-call events never fold with any other event (even with the same batchID)."""
+        if event.type in MARGIN_CALL_TYPES or any(
+            other.type in MARGIN_CALL_TYPES for other in self.events
+        ):
+            return False
         known = self.trade_ids
         disjoint = bool(event.trade_ids) and bool(known) and not (event.trade_ids & known)
         for other in self.events:
@@ -252,21 +268,24 @@ class Grouper:
 
     def add(self, event: Event, separate: bool = False):
         """Join the one matching group. With several candidates, prefer the one that
-        shares a trade; if none does, the event stays separate rather than guessing."""
-        matches = [] if separate else self.candidates(event)
+        shares a trade; if none does, the event stays separate rather than guessing.
+        Margin-call events always stay separate and flush immediately (window=0.0)."""
+        is_margin_call = event.type in MARGIN_CALL_TYPES
+        matches = [] if (separate or is_margin_call) else self.candidates(event)
         if len(matches) > 1:
             sharing = [g for g in matches if event.trade_ids & g.trade_ids]
             matches = sharing if len(sharing) == 1 else []
         if matches:
             matches[0].events.append(event)
             return matches[0]
-        group = Group(opened_at=self.clock(), events=[event], window=self.window)
+        group_window = 0.0 if is_margin_call else self.window
+        group = Group(opened_at=self.clock(), events=[event], window=group_window)
         self.groups.append(group)
         return group
 
     def ready(self) -> list[Group]:
         now = self.clock()
-        return [g for g in self.groups if now - g.opened_at >= self.window]
+        return [g for g in self.groups if now - g.opened_at >= g.window]
 
     def remove(self, group: Group):
         self.groups = [g for g in self.groups if g is not group]
@@ -327,8 +346,32 @@ def _margin_subject(tx: dict) -> str:
     }[tx["type"]]
 
 
+def _margin_status_lines(tx: dict) -> list[str]:
+    type_ = tx.get("type")
+    if type_ == "MARGIN_CALL_ENTER":
+        return [
+            "Status: Account has entered a margin call. Margin closeout risk is active.",
+            "Action: Review open positions, unrealized P&L, and available margin immediately; "
+            "reduce exposure or add margin.",
+        ]
+    if type_ == "MARGIN_CALL_EXTEND":
+        ext = tx.get("extensionNumber")
+        ext_label = f"#{ext}" if ext is not None else "(extension number unavailable)"
+        return [
+            f"Status: Margin call extended ({ext_label}). Account remains in margin call "
+            "and at risk of margin closeout.",
+            "Action: Review open positions and margin utilization immediately; "
+            "reduce exposure or add margin.",
+        ]
+    return [
+        "Status: Account has exited margin call.",
+        "Action: Verify remaining open positions, protective stops, and whether any trades "
+        "were closed during the margin event.",
+    ]
+
+
 def primary(group: Group) -> Event:
-    for wanted in ("ORDER_FILL", "MARGIN_CALL_ENTER", "MARGIN_CALL_EXTEND", "MARGIN_CALL_EXIT"):
+    for wanted in ("MARGIN_CALL_ENTER", "MARGIN_CALL_EXTEND", "MARGIN_CALL_EXIT", "ORDER_FILL"):
         for event in group.events:
             if event.type == wanted:
                 return event
@@ -407,6 +450,7 @@ def body_for(group: Group, currency: str | None) -> str:
         lines.append(f"Reason: {lead.raw.get('reason')}")
     else:
         lines.append(f"Reason: {lead.type}")
+        lines += _margin_status_lines(lead.raw)
     lines += [
         f"Trade IDs: {', '.join(trades) or 'n/a'}",
         f"Transaction IDs: {', '.join(str(i) for i in sorted(group.ids))}",

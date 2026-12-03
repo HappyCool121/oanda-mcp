@@ -21,7 +21,7 @@ def test_plist_template_is_valid_and_has_no_secrets():
     assert plist["ProgramArguments"][-1].endswith("/.local/share/oanda-mcp/bin/launch-listener")
 
 
-@pytest.mark.parametrize("name", ["launch-listener", "launch-mcp", "check-stale"])
+@pytest.mark.parametrize("name", ["launch-listener", "launch-mcp", "check-stale", "skip-gap"])
 def test_launchers_parse_and_point_at_stable_install(name):
     path = DEPLOY / "bin" / name
     subprocess.run(["/bin/sh", "-n", str(path)], check=True)
@@ -29,6 +29,41 @@ def test_launchers_parse_and_point_at_stable_install(name):
     assert "$home_dir/current/venv/bin/" in text and "workspaces" not in text
     if name != "check-stale":
         assert "export OANDA_ENV=practice" in text and "unset OANDA_ALLOW_LIVE" in text
+    if name == "skip-gap":
+        assert "export OANDA_TRADING_DISABLED=1" in text
+        assert "OANDA_LISTENER_DB" in text
+        assert 'oanda-listener" skip-gap "$@"' in text
+
+
+def test_install_includes_skip_gap_and_refuses_symlink(tmp_path):
+    if not shutil.which("git"):
+        pytest.skip("git unavailable")
+    script = (DEPLOY / "install.sh").read_text()
+    assert '"$home_dir/bin/skip-gap"' in script.split('refuse "$target is a symlink')[0]
+    assert "skip-gap" in script.split("for launcher in ")[1].splitlines()[0]
+
+    repo = DEPLOY.parent
+    sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    home = tmp_path / "home"
+    bin_dir = home / ".local" / "share" / "oanda-mcp" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "skip-gap").symlink_to(tmp_path / "outside")
+    result = subprocess.run(
+        ["/bin/sh", str(DEPLOY / "install.sh"), sha],
+        capture_output=True,
+        text=True,
+        env={
+            "HOME": str(home),
+            "PATH": "/usr/bin:/bin",
+            "OANDA_MCP_INSTALL_DRY_RUN": "1",
+        },
+    )
+    assert result.returncode == 64, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("arg", ["", "abc123", "g" * 40, "-rf"])

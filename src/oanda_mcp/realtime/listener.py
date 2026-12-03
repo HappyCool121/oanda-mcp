@@ -30,8 +30,26 @@ from ..safety import SafetyError, broker_id
 from .alerts import PriceAlertWatcher
 from .config import ListenerConfig
 from .delivery import OrcaDelivery, deliver_due
-from .events import Group, Grouper, OrderBook, OrderInfo, body_for, classify, is_late, subject_for
-from .store import Store, binding_for, canonical, now_ms, utcnow
+from .events import (
+    MARGIN_CALL_TYPES,
+    Group,
+    Grouper,
+    OrderBook,
+    OrderInfo,
+    body_for,
+    classify,
+    is_late,
+    subject_for,
+)
+from .store import (
+    PRIORITY_CRITICAL,
+    PRIORITY_HIGH,
+    Store,
+    binding_for,
+    canonical,
+    now_ms,
+    utcnow,
+)
 from .streaming import (
     Backoff,
     ReadOnlyClient,
@@ -287,6 +305,11 @@ class TransactionListener:
             return
         self.set_paused(False)
         await self.drain_buffer()
+        gap = self.store.open_gap()
+        if gap is not None and gap["skip_authorized_ms"] is not None:
+            # Operator authorized skipping this gap: wake replay immediately.
+            self.needs_replay = True
+            self.next_replay_at = 0.0
         behind = (
             self.needs_replay or bool(self.buffer) or self.broker_last > (self.highest_seen or 0)
         )
@@ -298,7 +321,7 @@ class TransactionListener:
         gap = self.store.open_gap()
         if gap is not None:
             if gap["from_id"] == self.highest_seen + 1 and gap["from_id"] in self.buffer:
-                self.store.close_gap(gap["from_id"], "recovered from the stream")
+                self.store.revoke_and_close_gap(gap["from_id"], "recovered from the stream")
             else:
                 return
         while self.room() and (self.highest_seen + 1) in self.buffer:
@@ -321,6 +344,8 @@ class TransactionListener:
                 if not await self.gap_cleared():
                     self.next_replay_at = self.clock() + self.config.gap_retry_seconds
                     return
+                if self.highest_seen >= watermark:
+                    break
                 if not await self.replay_page(watermark):
                     self.next_replay_at = self.clock() + self.config.gap_retry_seconds
                     return
@@ -342,6 +367,8 @@ class TransactionListener:
         On HTTP 416 the page is halved, down to a single ID, which is then read with a
         per-ID lookup; a 416 never turns existing transactions into a gap."""
         start = self.highest_seen + 1
+        if start > watermark:
+            return True
         end = min(watermark, start + self.config.replay_page - 1)
         while True:
             try:
@@ -395,9 +422,18 @@ class TransactionListener:
                     f"absent, run: oanda-listener skip-gap --from {from_id} --to {to_id}",
                 ]
             )
-            # Incidents reach every subscriber, whatever its filters.
+            # Incidents reach every subscriber, whatever its filters, at Priority 0.
             recipients = self.store.recipients(set(), set(), every=True)
-            self.store.commit_group([], recipients, subject, body, None, f"oanda-gap-{from_id}")
+            self.store.commit_group(
+                [],
+                recipients,
+                subject,
+                body,
+                None,
+                f"oanda-gap-{from_id}",
+                priority=PRIORITY_CRITICAL,
+                kind="listener",
+            )
 
     async def gap_cleared(self) -> bool:
         """True when no gap blocks the next ID: recovered from OANDA, or skipped by an
@@ -411,6 +447,26 @@ class TransactionListener:
             if gap["from_id"] > self.highest_seen + 1:
                 return True
         if gap["skip_authorized_ms"]:
+            in_range = sorted(k for k in self.buffer if gap["from_id"] <= k <= gap["to_id"])
+            if in_range:
+                first_buffered = in_range[0]
+                if first_buffered == gap["from_id"]:
+                    self.store.revoke_and_close_gap(gap["from_id"], "recovered from the stream")
+                    return True
+                shrunk_to = first_buffered - 1
+                for stale in [key for key in self.buffer if key <= shrunk_to]:
+                    del self.buffer[stale]
+                self.highest_seen = shrunk_to
+                self.advance()
+                self.store.close_skipped_gap(
+                    gap["from_id"],
+                    shrunk_to,
+                    "skipped by operator (shrunk before buffered transaction)",
+                )
+                self.store.set_meta(
+                    "last_skipped_range", f"{gap['from_id']}-{shrunk_to} skipped by operator"
+                )
+                return True
             for stale in [key for key in self.buffer if key <= gap["to_id"]]:
                 del self.buffer[stale]
             self.highest_seen = gap["to_id"]
@@ -450,7 +506,9 @@ class TransactionListener:
         if event is None:
             self.advance()
             return
-        self.grouper.add(event)  # still ambiguous -> it stays a separate message
+        self.grouper.add(
+            event, separate=event.type in MARGIN_CALL_TYPES
+        )  # still ambiguous -> it stays a separate message
 
     async def resolve_order(self, event):
         """Read-only lookup of a cancelled order's type, instrument and trade."""
@@ -495,18 +553,41 @@ class TransactionListener:
         if checkpoint is not None:
             self.store.advance_checkpoint(checkpoint)
 
+    @staticmethod
+    def _group_priority_and_kind(group: Group) -> tuple[int, str]:
+        if "margin_call" in group.kinds:
+            return PRIORITY_CRITICAL, "margin_call"
+        if "margin_closeout" in group.kinds:
+            return PRIORITY_CRITICAL, "margin_closeout"
+        return PRIORITY_HIGH, "tx"
+
+    def _has_room_for(self, priority: int, recipient_count: int) -> bool:
+        if recipient_count <= 0:
+            return True
+        if priority == PRIORITY_CRITICAL:
+            return self.store.critical_outbox_room(recipient_count) >= recipient_count
+        return self.store.outbox_room() >= recipient_count
+
     async def flush_ready(self):
         """Commit ready groups. A group stays in the grouper (holding the checkpoint
         below it) until its outbox rows, sent IDs and checkpoint commit together.
-        Admission guarantees one group's fan-out fits an empty outbox."""
-        for group in self.grouper.ready():
+        Priority 0 groups (margin calls / margin closeouts) flush first and use the
+        critical outbox reserve so fills or alerts never block emergencies."""
+        ready = sorted(
+            self.grouper.ready(),
+            key=lambda g: (self._group_priority_and_kind(g)[0], min(g.ids)),
+        )
+        for group in ready:
             if not group.instruments:
                 # Only a lone cancel can lack an instrument; look its order up (GET only).
                 for event in group.events:
                     if event.type == "ORDER_CANCEL" and not event.instrument:
                         await self.describe_cancelled_order(event)
             recipients = self.store.recipients(group.kinds, group.instruments)
-            if recipients and self.store.outbox_room() < len(recipients):
+            priority, kind = self._group_priority_and_kind(group)
+            if recipients and not self._has_room_for(priority, len(recipients)):
+                if priority == PRIORITY_CRITICAL:
+                    continue
                 return  # backpressure: keep it pending; the checkpoint stays below it
             self.store.commit_group(
                 group.ids,
@@ -515,6 +596,8 @@ class TransactionListener:
                 body_for(group, self.currency),
                 self.safe_checkpoint(excluding=group),
                 group.event_id,
+                priority=priority,
+                kind=kind,
             )
             self.grouper.remove(group)
 
@@ -529,12 +612,17 @@ async def ticker(interval, action, stop: asyncio.Event, sleep=asyncio.sleep):
 
 
 def prepare_store(settings, config: ListenerConfig) -> Store:
-    """The listener's startup: create or open the database bound to this environment and
-    account, persist the running capacity (refused if subscriptions exceed it), and seed
-    the configured default subscription (the only place that seeds)."""
-    store = Store(config.db_path, binding=(settings.environment, settings.account_id), create=True)
+    """The listener's startup: create, open, or migrate (v1 -> v2) the database bound to
+    this environment and account, persist running capacities (refused if subscriptions
+    exceed max_outbox), and seed the configured default subscription."""
+    store = Store(
+        config.db_path,
+        binding=(settings.environment, settings.account_id),
+        create=True,
+        migrate=True,
+    )
     try:
-        store.set_capacity(config.max_outbox)
+        store.set_capacity(config.max_outbox, config.max_alert_outbox)
         store.seed_default_subscription(config.default_bot, config.default_chat)
     except BaseException:
         store.close()
@@ -563,7 +651,7 @@ async def run_listener(settings, config: ListenerConfig, stop: asyncio.Event | N
     )
 
     async def deliver():
-        await deliver_due(store, delivery)
+        await deliver_due(store, delivery, alert_ttl_hours=config.alert_outbox_ttl_hours)
 
     tasks = [
         asyncio.create_task(listener.run(stop)),
