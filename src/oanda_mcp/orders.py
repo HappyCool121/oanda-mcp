@@ -35,7 +35,56 @@ CONFIRMATION_REQUIRED = (
 )
 
 
-def resolve_exits(intent: OrderIntent, entry: Decimal, precision: int):
+def resolve_trailing_distance(distance_pips: Decimal, spec) -> Decimal:
+    """Convert trailing distance in pips to price distance and validate broker bounds."""
+    try:
+        pips = dec(distance_pips)
+    except (ArithmeticError, SafetyError):
+        raise SafetyError("Trailing stop distance_pips must be a positive finite number") from None
+    if pips <= 0:
+        raise SafetyError("Trailing stop distance_pips must be positive")
+    if spec.minimum_trailing_stop_distance is None or spec.maximum_trailing_stop_distance is None:
+        raise SafetyError(
+            f"Instrument {spec.name} trailing stop distance bounds unavailable; "
+            "refusing unsafe trailing stop"
+        )
+    pip_size = Decimal(1).scaleb(spec.pip_location)
+    distance = round_price(pips * pip_size, spec.display_precision)
+    if distance <= 0:
+        raise SafetyError("Trailing stop distance rounds to zero at instrument precision")
+    if distance < spec.minimum_trailing_stop_distance:
+        raise SafetyError(
+            f"Trailing stop distance ({distance}, {pips} pips) is below instrument minimum "
+            f"({spec.minimum_trailing_stop_distance})"
+        )
+    if distance > spec.maximum_trailing_stop_distance:
+        raise SafetyError(
+            f"Trailing stop distance ({distance}, {pips} pips) exceeds instrument maximum "
+            f"({spec.maximum_trailing_stop_distance})"
+        )
+    return distance
+
+
+def nearest_stop_distance(
+    entry: Decimal, stop: Decimal | None, trailing_distance: Decimal | None
+) -> Decimal:
+    """Modeled stop distance from entry using whichever protective stop is nearer."""
+    distances: list[Decimal] = []
+    if stop is not None:
+        distances.append(abs(entry - stop))
+    if trailing_distance is not None:
+        distances.append(trailing_distance)
+    if not distances:
+        raise SafetyError("Order requires a protective stop (fixed or trailing)")
+    return min(distances)
+
+
+def resolve_exits(
+    intent: OrderIntent,
+    entry: Decimal,
+    precision: int,
+    trailing_distance: Decimal | None = None,
+):
     sign = Decimal(1) if intent.direction == "buy" else Decimal(-1)
 
     def ordinary(exit_, protective):
@@ -45,22 +94,36 @@ def resolve_exits(intent: OrderIntent, entry: Decimal, precision: int):
             return entry + (-sign if protective else sign) * exit_.value
         return None
 
-    stop = ordinary(intent.stop_loss, True)
+    stop = ordinary(intent.stop_loss, True) if intent.stop_loss is not None else None
     take = ordinary(intent.take_profit, False)
     if intent.take_profit is not None and intent.take_profit.kind == "risk_reward":
-        take = entry + sign * abs(entry - stop) * intent.take_profit.ratio
-    if intent.stop_loss.kind == "risk_reward":
+        stop_dist = nearest_stop_distance(
+            entry,
+            round_price(stop, precision) if stop is not None else None,
+            trailing_distance,
+        )
+        take = entry + sign * stop_dist * intent.take_profit.ratio
+    if intent.stop_loss is not None and intent.stop_loss.kind == "risk_reward":
         stop = entry - sign * abs(take - entry) / intent.stop_loss.ratio
-    stop = round_price(stop, precision)
+    stop = round_price(stop, precision) if stop is not None else None
     take = round_price(take, precision) if take is not None else None
-    validate_sides(intent.direction, entry, stop, take)
+    validate_sides(intent.direction, entry, stop, take, trailing_distance=trailing_distance)
     return stop, take
 
 
-def validate_sides(direction, entry, stop, take):
+def validate_sides(direction, entry, stop, take, *, trailing_distance: Decimal | None = None):
     sign = 1 if direction == "buy" else -1
-    if entry <= 0 or stop <= 0 or (entry - stop) * sign <= 0:
+    if entry <= 0:
+        raise SafetyError("Entry must be positive")
+    if stop is None and trailing_distance is None:
+        raise SafetyError("Order requires stop_loss and/or trailing_stop")
+    if stop is not None and (stop <= 0 or (entry - stop) * sign <= 0):
         raise SafetyError("Stop loss must be positive and on the protective side of entry")
+    if trailing_distance is not None:
+        if trailing_distance <= 0:
+            raise SafetyError("Trailing stop distance must be positive")
+        if entry - sign * trailing_distance <= 0:
+            raise SafetyError("Trailing stop starting trigger must be positive")
     if take is not None and (take <= 0 or (take - entry) * sign <= 0):
         raise SafetyError("Take profit must be positive and on the profit side of entry")
 
@@ -86,7 +149,7 @@ def validate_market_stop(direction, stop, quote):
         raise SafetyError("Market stop is crossed at the exit-side quote")
 
 
-def model_prices(direction, entry, bound, stop, take, precision):
+def model_prices(direction, entry, bound, stop, take, precision, *, trailing_distance=None):
     if bound is None:
         return entry, entry
     try:
@@ -96,7 +159,7 @@ def model_prices(direction, entry, bound, stop, take, precision):
     adverse = bound >= entry if direction == "buy" else bound <= entry
     if not adverse or bound <= 0 or round_price(bound, precision) != bound:
         raise SafetyError("Order price bound is invalid or entry is beyond the bound")
-    validate_sides(direction, bound, stop, take)
+    validate_sides(direction, bound, stop, take, trailing_distance=trailing_distance)
     return bound, max(entry, bound)
 
 
@@ -158,9 +221,13 @@ def extract_pending_entry_instruments(
 
 
 def _repricing_mode(intent: OrderIntent) -> str:
-    exits = [intent.stop_loss]
+    exits = []
+    if intent.stop_loss is not None:
+        exits.append(intent.stop_loss)
     if intent.take_profit is not None:
         exits.append(intent.take_profit)
+    if intent.trailing_stop is not None:
+        exits.append(intent.trailing_stop)
     if all(isinstance(item, Absolute) for item in exits):
         return "fixed_exits"
     if all(not isinstance(item, Absolute) for item in exits):
@@ -491,19 +558,37 @@ class Orders:
         else:
             entry, reference_used = await reference(self.client, spec, intent.entry)
         validate_entry(intent.order_type, intent.direction, entry, quote)
-        stop, take = resolve_exits(intent, entry, spec.display_precision)
+        trailing_pips = intent.trailing_stop.distance_pips if intent.trailing_stop else None
+        trailing_distance = (
+            resolve_trailing_distance(trailing_pips, spec) if trailing_pips is not None else None
+        )
+        stop, take = resolve_exits(
+            intent, entry, spec.display_precision, trailing_distance=trailing_distance
+        )
         sign = 1 if intent.direction == "buy" else -1
+        trailing_trigger = (
+            round_price(entry - sign * trailing_distance, spec.display_precision)
+            if trailing_distance is not None
+            else None
+        )
         order = {
             "type": intent.order_type.upper(),
             "instrument": spec.name,
             "positionFill": "DEFAULT",
             "timeInForce": "FOK" if intent.order_type == "market" else "GTD",
-            "stopLossOnFill": {"price": str(stop), "timeInForce": "GTC"},
         }
+        if stop is not None:
+            order["stopLossOnFill"] = {"price": str(stop), "timeInForce": "GTC"}
+        if trailing_distance is not None:
+            order["trailingStopLossOnFill"] = {
+                "distance": str(trailing_distance),
+                "timeInForce": "GTC",
+            }
         if take is not None:
             order["takeProfitOnFill"] = {"price": str(take), "timeInForce": "GTC"}
         if intent.order_type == "market":
-            validate_market_stop(intent.direction, stop, quote)
+            if stop is not None:
+                validate_market_stop(intent.direction, stop, quote)
             drift = self.settings.price_drift_tolerance * Decimal(1).scaleb(spec.pip_location)
             bound = (entry + sign * drift).quantize(
                 Decimal(1).scaleb(-spec.display_precision),
@@ -547,10 +632,18 @@ class Orders:
                     order["priceBound"] = original["priceBound"]
         require_valid_expiry(order, self.clock())
         risk_entry, notional_entry = model_prices(
-            intent.direction, entry, order.get("priceBound"), stop, take, spec.display_precision
+            intent.direction,
+            entry,
+            order.get("priceBound"),
+            stop,
+            take,
+            spec.display_precision,
+            trailing_distance=trailing_distance,
         )
         loss = conversion(quote, spec, account, "accountLoss")
-        worst_loss = abs(risk_entry - stop) * loss
+        entry_stop_distance = nearest_stop_distance(entry, stop, trailing_distance)
+        adverse_stop_distance = nearest_stop_distance(risk_entry, stop, trailing_distance)
+        worst_loss = adverse_stop_distance * loss
         budget = risk_budget(intent.size, account, self.settings)
         units = calculate_size(intent.size, worst_loss, budget, spec, self.settings)
         notional, margin = validate_limits(
@@ -575,7 +668,7 @@ class Orders:
         )
         require_fresh(quote, self.clock(), self.settings.stale_data_seconds)
         require_valid_expiry(order, self.clock())
-        rr = abs(take - entry) / abs(entry - stop) if take is not None else None
+        rr = abs(take - entry) / entry_stop_distance if take is not None else None
         raw_nav = account.get("NAV")
         nav = dec(raw_nav) if raw_nav is not None else Decimal("0")
         modeled_risk_pct_nav = round_price(modeled_stop_risk / nav * 100, 2) if nav > 0 else None
@@ -588,8 +681,11 @@ class Orders:
             "entry": entry,
             "take_profit": take,
             "stop_loss": stop,
+            "trailing_stop_pips": trailing_pips,
+            "trailing_stop_distance": trailing_distance,
+            "trailing_stop_trigger": trailing_trigger,
             "quantity": units,
-            "risk_amount": units * abs(entry - stop) * loss,
+            "risk_amount": units * entry_stop_distance * loss,
             "modeled_adverse_entry": risk_entry,
             "modeled_stop_risk": modeled_stop_risk,
             "modeled_risk_pct_nav": modeled_risk_pct_nav,
@@ -624,9 +720,7 @@ class Orders:
             raise SafetyError("max_drift_pips requires reference_price")
         item_id = _validate_approval_item_id(approval_item_id)
         if item_id and item_id in self.placed_approval_ids:
-            raise SafetyError(
-                f"Approval item {item_id} was already submitted; refusing duplicate"
-            )
+            raise SafetyError(f"Approval item {item_id} was already submitted; refusing duplicate")
         intent = intent.model_copy(deep=True)
         payload, preview, spec = await self._build(
             intent, reference_price=ref_price, max_drift_pips=max_drift
@@ -689,12 +783,17 @@ class Orders:
                     "Price drift exceeds tolerance; obtain a fresh prepare and confirmation"
                 )
             entry = current if preview["order_type"] == "market" else preview["entry"]
+            trailing_distance = preview.get("trailing_stop_distance")
             validate_entry(preview["order_type"], preview["direction"], entry, quote)
             validate_sides(
-                preview["direction"], entry, preview["stop_loss"], preview["take_profit"]
+                preview["direction"],
+                entry,
+                preview["stop_loss"],
+                preview["take_profit"],
+                trailing_distance=trailing_distance,
             )
             order = payload["order"]
-            if order["type"] == "MARKET":
+            if order["type"] == "MARKET" and preview["stop_loss"] is not None:
                 validate_market_stop(preview["direction"], preview["stop_loss"], quote)
             require_valid_expiry(order, self.clock())
             account_snapshot = await self.client.get("/summary")
@@ -708,10 +807,11 @@ class Orders:
                 preview["stop_loss"],
                 preview["take_profit"],
                 spec.display_precision,
+                trailing_distance=trailing_distance,
             )
-            per_unit = abs(risk_entry - preview["stop_loss"]) * conversion(
-                quote, spec, account, "accountLoss"
-            )
+            per_unit = nearest_stop_distance(
+                risk_entry, preview["stop_loss"], trailing_distance
+            ) * conversion(quote, spec, account, "accountLoss")
             budget = min(preview["risk_budget"], risk_budget(prepared.size, account, self.settings))
             validate_limits(
                 preview["quantity"],
@@ -769,15 +869,18 @@ class Orders:
 
 
 def preview_table(preview: dict):
-    rows = [
-        (key, preview[key])
-        for key in (
-            "instrument",
-            "direction",
-            "order_type",
-            "entry",
-            "take_profit",
-            "stop_loss",
+    keys = [
+        "instrument",
+        "direction",
+        "order_type",
+        "entry",
+        "take_profit",
+        "stop_loss",
+    ]
+    if preview.get("trailing_stop_distance") is not None:
+        keys.extend(["trailing_stop_pips", "trailing_stop_distance", "trailing_stop_trigger"])
+    keys.extend(
+        [
             "quantity",
             "risk_budget",
             "risk_amount",
@@ -789,8 +892,9 @@ def preview_table(preview: dict):
             "currency",
             "risk_reward",
             "status",
-        )
-    ]
+        ]
+    )
+    rows = [(key, preview[key]) for key in keys]
     effect = preview["position_effect"]
     for key in (
         "hedging_enabled",

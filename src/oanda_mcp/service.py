@@ -12,6 +12,7 @@ from .orders import (
     extract_pending_entry_instruments,
     pending_time_in_force,
     require_valid_expiry,
+    resolve_trailing_distance,
 )
 from .outcomes import close_result, execution_result, protective_result, result_details, transaction
 from .pnl import (
@@ -37,6 +38,21 @@ def protective_details(existing, price):
     if tif not in {"GTC", "GFD", "GTD"}:
         raise SafetyError("Unsupported protective order time-in-force")
     details = {"price": str(price), "timeInForce": tif}
+    if tif == "GTD" and existing.get("gtdTime"):
+        details["gtdTime"] = existing["gtdTime"]
+    if existing.get("clientExtensions") is not None:
+        details["clientExtensions"] = existing["clientExtensions"]
+    return details
+
+
+def trailing_protective_details(existing, distance):
+    existing = existing or {}
+    if existing.get("triggerCondition", "DEFAULT") not in {"DEFAULT", "TRIGGER_DEFAULT"}:
+        raise SafetyError("Cannot replace a protective order with a non-default trigger")
+    tif = existing.get("timeInForce", "GTC")
+    if tif not in {"GTC", "GFD", "GTD"}:
+        raise SafetyError("Unsupported protective order time-in-force")
+    details = {"distance": str(distance), "timeInForce": tif}
     if tif == "GTD" and existing.get("gtdTime"):
         details["gtdTime"] = existing["gtdTime"]
     if existing.get("clientExtensions") is not None:
@@ -120,6 +136,9 @@ class TradingService:
                     "created_at": item.get("createTime"),
                     "take_profit": item.get("takeProfitOnFill"),
                     "stop_loss": item.get("stopLossOnFill"),
+                    "trailing_stop": item.get("trailingStopLossOnFill"),
+                    "distance": item.get("distance"),
+                    "trailing_stop_value": item.get("trailingStopValue"),
                     "trade_id": item.get("tradeID"),
                 }
             )
@@ -399,14 +418,36 @@ class TradingService:
             "unattempted_order_ids": ids[len(results) :],
         }
 
-    async def modify_position(self, instrument, stop_loss=None, take_profit=None, side=None):
+    async def modify_position(
+        self,
+        instrument,
+        stop_loss=None,
+        take_profit=None,
+        side=None,
+        trailing_stop_pips=None,
+        remove_trailing_stop: bool = False,
+    ):
         mutation_allowed(self.client.settings)
-        if stop_loss is None and take_profit is None:
-            raise SafetyError("Specify stop_loss and/or take_profit price")
+        if (
+            stop_loss is None
+            and take_profit is None
+            and trailing_stop_pips is None
+            and not remove_trailing_stop
+        ):
+            raise SafetyError(
+                "Specify stop_loss, take_profit, trailing_stop_pips, and/or remove_trailing_stop"
+            )
+        if trailing_stop_pips is not None and remove_trailing_stop:
+            raise SafetyError("Cannot specify both trailing_stop_pips and remove_trailing_stop")
         if side not in (None, "long", "short"):
             raise SafetyError("side must be long or short")
         async with self.orders.lock:
             spec, _ = await self.instruments.resolve(instrument)
+            new_trailing_distance = (
+                resolve_trailing_distance(trailing_stop_pips, spec)
+                if trailing_stop_pips is not None
+                else None
+            )
             quote = await price(self.client, spec)
             require_fresh(quote)
             account = (await self.client.get("/summary"))["account"]
@@ -430,30 +471,63 @@ class TradingService:
                 current = quote["bid"] if units > 0 else quote["ask"]
                 existing_stop = trade.get("stopLossOrder") or {}
                 existing_take = trade.get("takeProfitOrder") or {}
-                if stop_loss is not None and (
-                    trade.get("guaranteedStopLossOrder") or trade.get("trailingStopLossOrder")
-                ):
-                    raise SafetyError("Cannot replace a guaranteed or trailing stop")
+                existing_trailing = trade.get("trailingStopLossOrder") or {}
+                if stop_loss is not None and trade.get("guaranteedStopLossOrder"):
+                    raise SafetyError("Cannot replace a guaranteed stop")
+                if remove_trailing_stop and not existing_trailing:
+                    raise SafetyError(f"Trade {id_} has no trailing stop to remove")
                 stop = stop_loss if stop_loss is not None else existing_stop.get("price")
                 take = take_profit if take_profit is not None else existing_take.get("price")
-                if stop is None:
+                has_trailing_after = (
+                    False
+                    if remove_trailing_stop
+                    else (new_trailing_distance is not None or bool(existing_trailing))
+                )
+                if stop is None and not has_trailing_after:
+                    if remove_trailing_stop:
+                        raise SafetyError(
+                            "Cannot remove trailing stop unless a fixed stop-loss remains"
+                        )
                     raise SafetyError("Every open trade requires a protective stop")
-                stop = round_price(dec(stop), spec.display_precision)
+                stop = round_price(dec(stop), spec.display_precision) if stop is not None else None
                 take = round_price(dec(take), spec.display_precision) if take is not None else None
-                if stop <= 0 or (current - stop) * sign <= 0:
+                if stop is not None and (stop <= 0 or (current - stop) * sign <= 0):
                     raise SafetyError("Stop is crossed or on the wrong side of current market")
                 if take is not None and (take <= 0 or (take - current) * sign <= 0):
                     raise SafetyError(
                         "Take profit is crossed or on the wrong side of current market"
                     )
-                total_risk += max((dec(trade["price"]) - stop) * sign, Decimal(0)) * abs(units)
-                body = {}
+                trade_entry = dec(trade["price"])
+                stop_losses_per_unit: list[Decimal] = []
+                if stop is not None:
+                    stop_losses_per_unit.append(max((trade_entry - stop) * sign, Decimal(0)))
+                if has_trailing_after:
+                    if new_trailing_distance is not None:
+                        trigger = current - sign * new_trailing_distance
+                        if trigger <= 0:
+                            raise SafetyError("Trailing stop trigger must be positive")
+                    elif existing_trailing.get("trailingStopValue") is not None:
+                        trigger = dec(existing_trailing["trailingStopValue"])
+                    elif existing_trailing.get("distance") is not None:
+                        trigger = current - sign * dec(existing_trailing["distance"])
+                    else:
+                        raise SafetyError("Existing trailing stop lacks trigger/distance")
+                    stop_losses_per_unit.append(max((trade_entry - trigger) * sign, Decimal(0)))
+                total_risk += min(stop_losses_per_unit) * abs(units)
+                body: dict = {}
                 if stop_loss is not None:
                     body["stopLoss"] = protective_details(existing_stop, stop)
                 if take_profit is not None:
                     body["takeProfit"] = protective_details(existing_take, take)
+                if new_trailing_distance is not None:
+                    body["trailingStopLoss"] = trailing_protective_details(
+                        existing_trailing, new_trailing_distance
+                    )
+                elif remove_trailing_stop:
+                    body["trailingStopLoss"] = None
                 for details in body.values():
-                    require_valid_expiry(details, self.orders.clock())
+                    if details is not None:
+                        require_valid_expiry(details, self.orders.clock())
                 updates.append((id_, body))
             total_risk *= conversion(quote, spec, account, "accountLoss")
             if total_risk > self.client.settings.max_risk_per_trade:
@@ -466,7 +540,8 @@ class TradingService:
                         quote, self.orders.clock(), self.client.settings.stale_data_seconds
                     )
                     for details in body.values():
-                        require_valid_expiry(details, self.orders.clock())
+                        if details is not None:
+                            require_valid_expiry(details, self.orders.clock())
                     async with self.orders.write_guard(scope):
                         raw = await self.client.mutate("PUT", f"/trades/{id_}/orders", body)
                         result = protective_result(raw, id_, body)

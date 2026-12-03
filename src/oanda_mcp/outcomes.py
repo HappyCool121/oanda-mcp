@@ -135,25 +135,37 @@ def execution_result(raw, order, replaced_id=None):
 
 def protective_result(raw, trade_id, requested):
     statuses, ids = {}, {}
-    for key in requested:
+    for key, value in requested.items():
         statuses[key] = "unknown"
-        for suffix, status in (
-            ("FillTransaction", "filled"),
-            ("CreatedCancelTransaction", "cancelled"),
-            ("RejectTransaction", "rejected"),
-            ("CancelRejectTransaction", "rejected"),
-            ("Transaction", "updated"),
-        ):
+        if value is None:
+            checks = (
+                ("CancelRejectTransaction", "rejected"),
+                ("CancelTransaction", "cancelled"),
+            )
+        else:
+            checks = (
+                ("FillTransaction", "filled"),
+                ("CreatedCancelTransaction", "cancelled"),
+                ("RejectTransaction", "rejected"),
+                ("CancelRejectTransaction", "rejected"),
+                ("Transaction", "updated"),
+            )
+        for suffix, status in checks:
             outcome = transaction(raw, f"{key}Order{suffix}")
             if outcome:
                 statuses[key] = status
                 ids[key] = transaction_id(outcome.get("id"))
                 break
+    reconcile = any(
+        (requested[key] is None and status != "cancelled")
+        or (requested[key] is not None and status != "updated")
+        for key, status in statuses.items()
+    )
     return {
         "trade_id": trade_id,
         "exits": statuses,
         "exit_transaction_ids": ids,
-        **result_details(raw, reconcile=any(status != "updated" for status in statuses.values())),
+        **result_details(raw, reconcile=reconcile),
     }
 
 

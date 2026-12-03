@@ -25,6 +25,8 @@ def spec(name="EUR_USD", **changes):
         "tradeUnitsPrecision": 0,
         "minimumTradeSize": "1",
         "maximumOrderUnits": "100000000",
+        "minimumTrailingStopDistance": "0.00050",
+        "maximumTrailingStopDistance": "1.00000",
     }
     if name == "SPX500_USD":
         data.update(
@@ -33,6 +35,8 @@ def spec(name="EUR_USD", **changes):
             tradeUnitsPrecision=1,
             minimumTradeSize="0.1",
             marginRate="0.05",
+            minimumTrailingStopDistance="0.5",
+            maximumTrailingStopDistance="10000.0",
         )
     data.update(changes)
     return data

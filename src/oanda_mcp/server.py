@@ -279,9 +279,22 @@ def create_server(settings: Settings | None = None, store_path=None):
         stop_loss: Decimal | None = None,
         take_profit: Decimal | None = None,
         side: Literal["long", "short"] | None = None,
+        trailing_stop_pips: Decimal | None = None,
+        remove_trailing_stop: bool = False,
     ) -> dict:
-        """User-approved protective price updates through trade-level dependent order endpoints."""
-        return clean(await service.modify_position(instrument, stop_loss, take_profit, side))
+        """Protective updates on open trades (fixed stop_loss, take_profit, and/or native
+        trailing_stop_pips / remove_trailing_stop). Refuses removing a trailing stop unless
+        a fixed stop-loss remains."""
+        return clean(
+            await service.modify_position(
+                instrument,
+                stop_loss,
+                take_profit,
+                side,
+                trailing_stop_pips=trailing_stop_pips,
+                remove_trailing_stop=remove_trailing_stop,
+            )
+        )
 
     @app.tool(annotations=write)
     async def close_position(
