@@ -1,5 +1,6 @@
 """Live-state protective classification, bot identity, mutation tokens, and local action journal."""
 
+import fcntl
 import json
 import os
 import re
@@ -184,6 +185,7 @@ def classify_modify_position(
     take_profit: Decimal | None,
     trailing_distance: Decimal | None,
     remove_trailing_stop: bool,
+    quote: dict | None = None,
 ) -> ClassificationResult:
     """Classify a modify_position request against LIVE trade state (fail closed on any doubt).
 
@@ -304,34 +306,60 @@ def classify_modify_position(
                 reasons.append(f"trade {tid}: add trailing stop (distance {trailing_distance})")
             else:
                 raw_old_dist = existing_trailing.get("distance")
+                raw_old_trigger = existing_trailing.get("trailingStopValue")
                 if raw_old_dist is None:
                     verdicts.append("unknown")
                     reasons.append(f"trade {tid}: existing trailing stop lacks distance")
+                elif raw_old_trigger is None:
+                    verdicts.append("unknown")
+                    reasons.append(f"trade {tid}: existing trailing stop lacks trailingStopValue")
+                elif quote is None or quote.get("stale") or not quote.get("tradeable", True):
+                    verdicts.append("unknown")
+                    reasons.append(
+                        f"trade {tid}: fresh tradeable live quote unavailable for trailing stop"
+                    )
                 else:
-                    try:
-                        old_dist = dec(raw_old_dist)
-                    except (ArithmeticError, SafetyError):
+                    raw_exit = quote.get("bid") if sign > 0 else quote.get("ask")
+                    if raw_exit is None:
                         verdicts.append("unknown")
-                        reasons.append(f"trade {tid}: unreadable existing trailing distance")
+                        reasons.append(f"trade {tid}: live exit quote missing for trailing stop")
                     else:
-                        if trailing_distance < old_dist:
-                            verdicts.append("protective")
+                        try:
+                            old_dist = dec(raw_old_dist)
+                            old_trigger = dec(raw_old_trigger)
+                            current_exit = dec(raw_exit)
+                        except (ArithmeticError, SafetyError):
+                            verdicts.append("unknown")
                             reasons.append(
-                                f"trade {tid}: tighten trailing distance "
-                                f"{old_dist} -> {trailing_distance}"
-                            )
-                        elif trailing_distance == old_dist:
-                            verdicts.append("risk_increasing")
-                            reasons.append(
-                                f"trade {tid}: trailing distance unchanged at {trailing_distance} "
-                                "(not strictly tightening)"
+                                f"trade {tid}: unreadable trailing stop distance/trigger/quote"
                             )
                         else:
-                            verdicts.append("risk_increasing")
-                            reasons.append(
-                                f"trade {tid}: loosen trailing distance "
-                                f"{old_dist} -> {trailing_distance}"
-                            )
+                            new_trigger = current_exit - sign * trailing_distance
+                            if trailing_distance > old_dist:
+                                verdicts.append("risk_increasing")
+                                reasons.append(
+                                    f"trade {tid}: loosen trailing distance "
+                                    f"{old_dist} -> {trailing_distance}"
+                                )
+                            elif trailing_distance == old_dist:
+                                verdicts.append("risk_increasing")
+                                reasons.append(
+                                    f"trade {tid}: trailing distance unchanged at "
+                                    f"{trailing_distance} (not strictly tightening)"
+                                )
+                            elif (new_trigger - old_trigger) * sign < 0:
+                                verdicts.append("risk_increasing")
+                                reasons.append(
+                                    f"trade {tid}: replacing trailing stop on pullback would "
+                                    f"widen active trigger {old_trigger} -> {new_trigger}"
+                                )
+                            else:
+                                verdicts.append("protective")
+                                reasons.append(
+                                    f"trade {tid}: tighten trailing distance "
+                                    f"{old_dist} -> {trailing_distance} "
+                                    f"(trigger {old_trigger} -> {new_trigger})"
+                                )
 
     return ClassificationResult(
         classification=_combine_classifications(verdicts),
@@ -497,8 +525,9 @@ class ActionJournal:
         classification: ClassificationResult,
         transaction_ids: list[str],
         status: str,
+        error: str | None = None,
     ) -> dict:
-        entry = {
+        entry: dict = {
             "id": secrets.token_hex(12),
             "timestamp": format_rfc3339(timestamp),
             "bot": bot,
@@ -513,12 +542,25 @@ class ActionJournal:
             "transaction_ids": [str(tx) for tx in transaction_ids if tx],
             "status": status,
         }
+        if error is not None:
+            clean_err = CONTROL_CHARS.sub(" ", str(error)).strip()[:300]
+            if clean_err:
+                entry["error"] = clean_err
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        line = json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n"
+        payload = (json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, line.encode("utf-8"))
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write to action journal")
+                    view = view[written:]
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
         return entry

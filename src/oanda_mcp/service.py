@@ -15,7 +15,7 @@ from .autonomy import (
     resolve_bot_name,
     validate_reason,
 )
-from .client import BrokerError, OANDAClient, transaction_id
+from .client import BrokerError, OANDAClient, UnknownMutation, transaction_id
 from .instruments import Instruments
 from .models import Absolute, CandleQuery, OrderIntent, UnitsSize
 from .orders import (
@@ -703,6 +703,25 @@ class TradingService:
                     if status != "cancelled":
                         break
                 except (BrokerError, SafetyError) as error:
+                    if is_autonomous:
+                        tx_ids = [r["transaction_id"] for r in results if r.get("transaction_id")]
+                        err_status = (
+                            "unknown_mutation"
+                            if isinstance(error, UnknownMutation)
+                            else "partial_error"
+                        )
+                        self.journal.append(
+                            timestamp=self.orders.clock(),
+                            bot=resolved_bot,
+                            tool="cancel_order",
+                            reason=validated_reason or "",
+                            instrument=canonical_instrument,
+                            target_ids=ids,
+                            classification=classification,
+                            transaction_ids=tx_ids,
+                            status=err_status,
+                            error=f"{type(error).__name__} on order {id_}: {error}",
+                        )
                     raise BrokerError(
                         f"Cancel failed/unknown for {id_}; previously processed IDs: "
                         f"{[r['order_id'] for r in results]}; {error}"
@@ -883,6 +902,7 @@ class TradingService:
                 take_profit=rounded_take_req,
                 trailing_distance=new_trailing_distance,
                 remove_trailing_stop=remove_trailing_stop,
+                quote=quote,
             )
             fp = self._mutation_fingerprint(
                 "modify_position",
@@ -929,6 +949,30 @@ class TradingService:
                     if result["reconciliation_required"]:
                         break
                 except (BrokerError, SafetyError) as error:
+                    if is_autonomous:
+                        tx_ids = [
+                            tx_id
+                            for r in results
+                            for tx_id in (r.get("exit_transaction_ids") or {}).values()
+                            if tx_id
+                        ]
+                        err_status = (
+                            "unknown_mutation"
+                            if isinstance(error, UnknownMutation)
+                            else "partial_error"
+                        )
+                        self.journal.append(
+                            timestamp=self.orders.clock(),
+                            bot=resolved_bot,
+                            tool="modify_position",
+                            reason=validated_reason or "",
+                            instrument=spec.name,
+                            target_ids=ids,
+                            classification=classification,
+                            transaction_ids=tx_ids,
+                            status=err_status,
+                            error=f"{type(error).__name__} on trade {id_}: {error}",
+                        )
                     raise BrokerError(
                         f"Protective update failed/unknown for {id_}; processed trade IDs: "
                         f"{[r['trade_id'] for r in results]}; {error}"
@@ -1047,10 +1091,31 @@ class TradingService:
                 return {**prep, "instrument": spec.name, "resolved_close": body}
 
             scope = ("close", spec.name)
-            async with self.orders.write_guard(scope):
-                raw = await self.client.mutate("PUT", f"/positions/{spec.name}/close", body)
-                result = close_result(raw, body, expected_units)
-                self.orders.record_outcome(scope, result)
+            try:
+                async with self.orders.write_guard(scope):
+                    raw = await self.client.mutate("PUT", f"/positions/{spec.name}/close", body)
+                    result = close_result(raw, body, expected_units)
+                    self.orders.record_outcome(scope, result)
+            except (BrokerError, SafetyError) as error:
+                if is_autonomous:
+                    err_status = (
+                        "unknown_mutation"
+                        if isinstance(error, UnknownMutation)
+                        else "partial_error"
+                    )
+                    self.journal.append(
+                        timestamp=self.orders.clock(),
+                        bot=resolved_bot,
+                        tool="close_position",
+                        reason=validated_reason or "",
+                        instrument=spec.name,
+                        target_ids=target_ids,
+                        classification=classification,
+                        transaction_ids=[],
+                        status=err_status,
+                        error=f"{type(error).__name__}: {error}",
+                    )
+                raise
             if is_autonomous:
                 tx_ids = [
                     side_res["transaction_id"]

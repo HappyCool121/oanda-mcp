@@ -649,3 +649,262 @@ async def test_action_journal_permissions_bot_precedence_and_filtering(broker, t
     finally:
         await service_shared.client.close()
         await service_pinned.client.close()
+
+
+# ------------------------------------------------------------------ Safety review regressions
+
+
+async def test_classifier_blocks_trailing_stop_pullback_widening_long_and_short(broker, tmp_path):
+    """P1-1: Replacing a trailing stop with a smaller distance on a pullback can reset
+    the active trigger wider than trailingStopValue. Must classify risk_increasing."""
+    service = _make_service(broker, tmp_path, bot_name="onda")
+    try:
+        # LONG pullback: rallied to 1.10500 (20-pip trail locked trailingStopValue=1.10300),
+        # pulled back to bid=1.10320. A 15-pip replacement resets trigger to 1.10170 (< 1.10300!).
+        broker.bid = "1.10320"
+        broker.ask = "1.10330"
+        _mock_trades(
+            "EUR_USD",
+            [
+                {
+                    "id": "10",
+                    "state": "OPEN",
+                    "instrument": "EUR_USD",
+                    "currentUnits": "1000",
+                    "price": "1.10000",
+                    "trailingStopLossOrder": {
+                        "id": "20",
+                        "distance": "0.00200",
+                        "trailingStopValue": "1.10300",
+                        "timeInForce": "GTC",
+                    },
+                }
+            ],
+        )
+        route_long = respx.put(BASE + ACCOUNT + "/trades/10/orders").respond(200, json={})
+        with pytest.raises(SafetyError, match="widen active trigger.*requires owner approval"):
+            await service.modify_position(
+                "EUR_USD", trailing_stop_pips=Decimal("15"), reason="Tighten trail on pullback"
+            )
+        assert route_long.call_count == 0
+
+        # Missing trailingStopValue must also fail closed (unknown -> requires owner approval).
+        _mock_trades(
+            "EUR_USD",
+            [
+                {
+                    "id": "10",
+                    "state": "OPEN",
+                    "instrument": "EUR_USD",
+                    "currentUnits": "1000",
+                    "price": "1.10000",
+                    "trailingStopLossOrder": {
+                        "id": "20",
+                        "distance": "0.00200",
+                        "timeInForce": "GTC",
+                    },
+                }
+            ],
+        )
+        with pytest.raises(SafetyError, match="trailingStopValue.*requires owner approval"):
+            await service.modify_position(
+                "EUR_USD", trailing_stop_pips=Decimal("10"), reason="Tighten without trigger"
+            )
+        assert route_long.call_count == 0
+
+        # SHORT pullback: fell to 1.09500 (20-pip trail locked trailingStopValue=1.09700),
+        # bounced to ask=1.09680. A 15-pip replacement resets trigger to 1.09830 (> 1.09700!).
+        broker.bid = "1.09670"
+        broker.ask = "1.09680"
+        _mock_trades(
+            "EUR_USD",
+            [
+                {
+                    "id": "11",
+                    "state": "OPEN",
+                    "instrument": "EUR_USD",
+                    "currentUnits": "-1000",
+                    "price": "1.10000",
+                    "trailingStopLossOrder": {
+                        "id": "21",
+                        "distance": "0.00200",
+                        "trailingStopValue": "1.09700",
+                        "timeInForce": "GTC",
+                    },
+                }
+            ],
+        )
+        route_short = respx.put(BASE + ACCOUNT + "/trades/11/orders").respond(200, json={})
+        with pytest.raises(SafetyError, match="widen active trigger.*requires owner approval"):
+            await service.modify_position(
+                "EUR_USD", trailing_stop_pips=Decimal("15"), reason="Tighten short trail"
+            )
+        assert route_short.call_count == 0
+
+        # SHORT genuine tightening: ask=1.09500, old=1.09700, 12-pip trail -> 1.09620 <= 1.09700.
+        broker.bid = "1.09490"
+        broker.ask = "1.09500"
+        route_short.respond(200, json={"trailingStopLossOrderTransaction": {"id": "22"}})
+        ok = await service.modify_position(
+            "EUR_USD", trailing_stop_pips=Decimal("12"), reason="Lock profit on short"
+        )
+        assert ok["autonomy"]["executed_autonomously"] is True
+        assert route_short.call_count == 1
+    finally:
+        await service.client.close()
+
+
+async def test_autonomous_partial_error_and_unknown_mutation_are_journaled(broker, tmp_path):
+    """P2-1: Partial failures and ambiguous timeouts (UnknownMutation) during autonomous
+    broker writes must still append an audit record to the action journal before re-raising."""
+    from oanda_mcp.client import BrokerError, UnknownMutation
+
+    service = _make_service(broker, tmp_path, bot_name="onda")
+    try:
+        # 1. Partial failure on multi-trade modify_position: trade 10 succeeds, trade 11 fails 500.
+        _mock_trades(
+            "EUR_USD",
+            [
+                {
+                    "id": "10",
+                    "state": "OPEN",
+                    "instrument": "EUR_USD",
+                    "currentUnits": "1000",
+                    "price": "1.09500",
+                    "stopLossOrder": {"id": "20", "price": "1.08500", "timeInForce": "GTC"},
+                },
+                {
+                    "id": "11",
+                    "state": "OPEN",
+                    "instrument": "EUR_USD",
+                    "currentUnits": "1000",
+                    "price": "1.09500",
+                    "stopLossOrder": {"id": "21", "price": "1.08600", "timeInForce": "GTC"},
+                },
+            ],
+        )
+        respx.put(BASE + ACCOUNT + "/trades/10/orders").respond(
+            200, json={"stopLossOrderTransaction": {"id": "301"}}
+        )
+        respx.put(BASE + ACCOUNT + "/trades/11/orders").respond(
+            400, json={"errorMessage": "rejected"}
+        )
+        with pytest.raises(BrokerError, match="processed trade IDs: \\['10'\\]"):
+            await service.modify_position(
+                "EUR_USD", stop_loss=Decimal("1.09000"), reason="Tighten both"
+            )
+        entries = (await service.get_action_journal())["entries"]
+        assert len(entries) == 1
+        assert entries[0]["tool"] == "modify_position"
+        assert entries[0]["status"] == "partial_error"
+        assert entries[0]["transaction_ids"] == ["301"]
+        assert "11" in entries[0]["error"]
+
+        # 2. UnknownMutation (timeout) on autonomous close_position journals unknown_mutation.
+        respx.get(BASE + ACCOUNT + "/positions/EUR_USD").respond(
+            200,
+            json={
+                "position": {"long": {"units": "1000", "tradeIDs": ["10"]}, "short": {"units": "0"}}
+            },
+        )
+        respx.put(BASE + ACCOUNT + "/positions/EUR_USD/close").mock(
+            side_effect=httpx.ReadTimeout("timed out")
+        )
+        with pytest.raises(UnknownMutation):
+            await service.close_position("EUR_USD", "long", "50%", reason="Reduce risk")
+        entries = (await service.get_action_journal())["entries"]
+        assert len(entries) == 2
+        assert entries[0]["tool"] == "close_position"
+        assert entries[0]["status"] == "unknown_mutation"
+        assert "UnknownMutation" in entries[0]["error"]
+
+        # 3. Partial failure on autonomous cancel_order(all_orders=True) records first cancel tx.
+        broker.pending = [
+            {
+                "id": "51",
+                "instrument": "EUR_USD",
+                "type": "LIMIT",
+                "state": "PENDING",
+                "units": "1000",
+                "price": "1.08000",
+            },
+            {
+                "id": "52",
+                "instrument": "EUR_USD",
+                "type": "LIMIT",
+                "state": "PENDING",
+                "units": "1000",
+                "price": "1.07500",
+            },
+        ]
+        respx.put(BASE + ACCOUNT + "/orders/51/cancel").respond(
+            200, json={"orderCancelTransaction": {"id": "401"}}
+        )
+        respx.put(BASE + ACCOUNT + "/orders/52/cancel").mock(
+            side_effect=httpx.ReadTimeout("timed out")
+        )
+        with pytest.raises(BrokerError, match="previously processed IDs: \\['51'\\]"):
+            await service.cancel_order(
+                all_orders=True, instrument="EUR_USD", reason="Cancel stale entries"
+            )
+        entries = (await service.get_action_journal())["entries"]
+        assert len(entries) == 3
+        assert entries[0]["tool"] == "cancel_order"
+        assert entries[0]["status"] == "unknown_mutation"
+        assert entries[0]["transaction_ids"] == ["401"]
+    finally:
+        await service.client.close()
+
+
+async def test_kill_switch_blocks_all_autonomous_protective_mutations(
+    broker, tmp_path, monkeypatch
+):
+    """P3-3: OANDA_TRADING_DISABLED=1 must block every autonomous mutation even under
+    OANDA_AUTONOMY=protective with a valid protective reason."""
+    monkeypatch.setenv("OANDA_TRADING_DISABLED", "1")
+    service = _make_service(broker, tmp_path, bot_name="onda", autonomy="protective")
+    try:
+        with pytest.raises(SafetyError, match="OANDA_TRADING_DISABLED"):
+            await service.modify_position(
+                "EUR_USD", stop_loss=Decimal("1.09500"), reason="Tighten stop"
+            )
+        with pytest.raises(SafetyError, match="OANDA_TRADING_DISABLED"):
+            await service.close_position("EUR_USD", "long", "50%", reason="Partial close")
+        with pytest.raises(SafetyError, match="OANDA_TRADING_DISABLED"):
+            await service.cancel_order("42", reason="Cancel pending entry")
+        assert not respx.calls
+        assert not (tmp_path / "journal.jsonl").exists()
+    finally:
+        await service.client.close()
+
+
+def test_action_journal_large_entry_writes_intact_under_flock(tmp_path):
+    """P3-4: Entries larger than 4096 bytes write completely and parse cleanly under flock."""
+    from datetime import UTC, datetime
+
+    from oanda_mcp.autonomy import ActionJournal, ClassificationResult
+
+    path = tmp_path / "large.jsonl"
+    journal = ActionJournal(path)
+    big_before = [{"trade_id": str(i), "stop_loss": "1.08000", "pad": "x" * 100} for i in range(60)]
+    cls = ClassificationResult(
+        classification="protective",
+        reasons=tuple(f"trade {i}: tighten stop" for i in range(60)),
+        before=big_before,
+        after=big_before,
+    )
+    journal.append(
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        bot="onda",
+        tool="modify_position",
+        reason="Batch tighten",
+        instrument="EUR_USD",
+        target_ids=[str(i) for i in range(60)],
+        classification=cls,
+        transaction_ids=[str(1000 + i) for i in range(60)],
+        status="updated",
+    )
+    assert path.stat().st_size > 8192
+    read_back = journal.read(limit=10)
+    assert read_back["count"] == 1
+    assert len(read_back["entries"][0]["target_ids"]) == 60
