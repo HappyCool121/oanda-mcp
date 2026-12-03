@@ -36,6 +36,7 @@ from .pnl import (
     trading_day_start,
 )
 from .pricing import candles, dec, price, require_fresh, round_price
+from .risk import compute_risk_snapshot
 from .safety import SafetyError, broker_id, mutation_allowed
 from .sizing import conversion, floor_units
 
@@ -274,6 +275,24 @@ class TradingService:
             ]
         }
 
+    async def get_risk_snapshot(self):
+        account = (await self.client.get("/summary"))["account"]
+        raw_trades = await self.client.get("/openTrades")
+        open_trades = raw_trades.get("trades", [])
+        if not isinstance(open_trades, list):
+            raise SafetyError("Malformed broker /openTrades response")
+        raw_pending = await self.client.get("/pendingOrders")
+        pending_orders = raw_pending.get("orders", [])
+        if not isinstance(pending_orders, list):
+            raise SafetyError("Malformed broker /pendingOrders response")
+        return await compute_risk_snapshot(
+            self.client,
+            account=account,
+            open_trades=open_trades,
+            pending_orders=pending_orders,
+            settings=self.client.settings,
+        )
+
     async def get_daily_summary(
         self,
         start: str | datetime | None = None,
@@ -311,7 +330,16 @@ class TradingService:
         }
         sanitized_account = {name: raw_account.get(key) for name, key in account_fields.items()}
         open_positions = (await self.get_positions())["positions"]
+        raw_pending_orders = (await self.client.get("/pendingOrders")).get("orders", [])
+        raw_open_trades = (await self.client.get("/openTrades")).get("trades", [])
         pending_orders = (await self.get_orders())["orders"]
+        risk_snapshot = await compute_risk_snapshot(
+            self.client,
+            account=raw_account,
+            open_trades=raw_open_trades if isinstance(raw_open_trades, list) else [],
+            pending_orders=raw_pending_orders if isinstance(raw_pending_orders, list) else [],
+            settings=settings,
+        )
         pnl = await fetch_period_pnl(
             self.client,
             start_utc,
@@ -374,6 +402,36 @@ class TradingService:
                 str(daily_loss_remaining) if daily_loss_remaining is not None else None
             ),
             "daily_loss_window_start": format_rfc3339(current_day_start),
+            "max_total_open_risk": (
+                str(settings.max_total_open_risk)
+                if settings.max_total_open_risk is not None
+                else None
+            ),
+            "max_total_open_risk_pct_nav": (
+                str(settings.max_total_open_risk_pct_nav)
+                if settings.max_total_open_risk_pct_nav is not None
+                else None
+            ),
+            "total_open_risk": str(risk_snapshot["total_open_risk"]),
+            "total_open_risk_pct_nav": (
+                str(risk_snapshot["total_open_risk_pct_nav"])
+                if risk_snapshot["total_open_risk_pct_nav"] is not None
+                else None
+            ),
+            "open_risk_effective_cap": (
+                str(risk_snapshot["caps"]["effective_cap"])
+                if risk_snapshot["caps"]["effective_cap"] is not None
+                else None
+            ),
+            "open_risk_headroom": (
+                str(risk_snapshot["caps"]["headroom"])
+                if risk_snapshot["caps"]["headroom"] is not None
+                else None
+            ),
+            "has_unprotected_trades": risk_snapshot["has_unprotected"],
+            "unprotected_trades_count": len(risk_snapshot["unprotected_trades"]),
+            "unprotected_pending_orders_count": len(risk_snapshot["unprotected_pending_orders"]),
+            "unprotected_trades": risk_snapshot["unprotected_trades"],
         }
         realized = {
             "trading_pl": str(pnl["trading_pl"]),

@@ -30,7 +30,7 @@ from pathlib import Path
 
 from .config import valid_bot, valid_chat
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_MAX_OUTBOX = 5000
 DEFAULT_MAX_ALERT_OUTBOX = 200
 MIN_ALERT_OUTBOX = 10
@@ -98,6 +98,10 @@ SCHEMA = [
         closed_ms INTEGER,
         resolution TEXT)""",
     "CREATE TABLE incidents (condition TEXT PRIMARY KEY, outage_key TEXT NOT NULL)",
+    """CREATE TABLE unprotected_alerts (
+        trade_id TEXT PRIMARY KEY,
+        instrument TEXT,
+        alerted_at TEXT NOT NULL)""",
 ]
 
 # Event kinds a subscription may filter on. Each forwarded message carries one or more.
@@ -115,6 +119,7 @@ EVENT_KINDS = {
     "cancel",
     "margin_call",
     "price_alert",
+    "unprotected_trade",
     "listener",
 }
 ALERT_STATUSES = {"active", "triggered", "cancelled", "expired"}
@@ -206,11 +211,25 @@ def _migrate_v1_to_v2(db: sqlite3.Connection, tables: set[str]):
     alert_cols = _table_columns(db, "alerts")
     if "delayed" not in alert_cols:
         db.execute("ALTER TABLE alerts ADD COLUMN delayed INTEGER NOT NULL DEFAULT 0")
+    db.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+
+
+def _migrate_v2_to_v3(db: sqlite3.Connection, tables: set[str]):
+    """Atomically migrate a schema v2 database to schema v3 inside an active transaction."""
+    if not V1_REQUIRED_TABLES <= tables:
+        missing = sorted(V1_REQUIRED_TABLES - tables)
+        raise StoreError(f"listener schema 2 database is missing tables: {', '.join(missing)}")
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS unprotected_alerts (
+            trade_id TEXT PRIMARY KEY,
+            instrument TEXT,
+            alerted_at TEXT NOT NULL)"""
+    )
     db.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
 
 
 def migrate_database(path: Path | str, *, binding=None) -> dict:
-    """Explicit, idempotent single-transaction migration from schema v1 to v2."""
+    """Explicit, idempotent single-transaction migration from schema v1/v2 to v3."""
     resolved = canonical(path)
     if not resolved.exists():
         raise StoreError(f"no listener database at {resolved}; the listener has not started")
@@ -231,7 +250,7 @@ def migrate_database(path: Path | str, *, binding=None) -> dict:
             if "meta" in tables:
                 row = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
                 version = row["value"] if row else None
-            if version not in {"1", str(SCHEMA_VERSION)}:
+            if version not in {"1", "2", str(SCHEMA_VERSION)}:
                 raise StoreError(
                     f"{resolved} has listener schema {version or 'unknown'}; this code needs "
                     f"schema {SCHEMA_VERSION}. Move the old file aside and restart."
@@ -246,6 +265,10 @@ def migrate_database(path: Path | str, *, binding=None) -> dict:
             from_version = int(version)
             if version == "1":
                 _migrate_v1_to_v2(db, tables)
+                _migrate_v2_to_v3(db, tables)
+                migrated = True
+            elif version == "2":
+                _migrate_v2_to_v3(db, tables)
                 migrated = True
             db.execute("COMMIT")
         except BaseException:
@@ -303,8 +326,7 @@ class Store:
 
     def _check_readonly(self, db: sqlite3.Connection, path: Path, wanted: str | None):
         tables = {
-            row["name"]
-            for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
         if not tables:
             raise StoreError(f"no listener database at {path}")
@@ -312,9 +334,9 @@ class Store:
         if "meta" in tables:
             row = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             version = row["value"] if row else None
-        if version == "1":
+        if version in {"1", "2"}:
             raise StoreError(
-                f"{path} has listener schema 1; this code needs schema {SCHEMA_VERSION}. "
+                f"{path} has listener schema {version}; this code needs schema {SCHEMA_VERSION}. "
                 "Run `oanda-listener migrate` or restart the listener to migrate."
             )
         if version != str(SCHEMA_VERSION):
@@ -339,8 +361,7 @@ class Store:
         migrate: bool,
     ):
         tables = {
-            row["name"]
-            for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
         if not tables:
             if not create:
@@ -355,7 +376,7 @@ class Store:
         if "meta" in tables:
             row = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             version = row["value"] if row else None
-        if version == "1":
+        if version in {"1", "2"}:
             current = db.execute("SELECT value FROM meta WHERE key = 'binding'").fetchone()
             if wanted is not None and (current is None or current["value"] != wanted):
                 raise BindingMismatch(
@@ -364,10 +385,13 @@ class Store:
                 )
             if not migrate:
                 raise StoreError(
-                    f"{path} has listener schema 1; this code needs schema {SCHEMA_VERSION}. "
-                    "Run `oanda-listener migrate` or restart the listener to migrate."
+                    f"{path} has listener schema {version}; this code needs schema "
+                    f"{SCHEMA_VERSION}. Run `oanda-listener migrate` or restart the listener "
+                    "to migrate."
                 )
-            _migrate_v1_to_v2(db, tables)
+            if version == "1":
+                _migrate_v1_to_v2(db, tables)
+            _migrate_v2_to_v3(db, tables)
             return
         if version != str(SCHEMA_VERSION):
             raise StoreError(
@@ -809,9 +833,7 @@ class Store:
             ).rowcount
             if changed != 1:
                 return False
-            self.set_meta(
-                "last_skipped_range", f"{from_id}-{final_to_id} skipped by operator", db
-            )
+            self.set_meta("last_skipped_range", f"{from_id}-{final_to_id} skipped by operator", db)
             if checkpoint is not None:
                 self._advance(db, checkpoint)
         return True
@@ -853,6 +875,46 @@ class Store:
 
     def clear_incident(self, condition: str):
         self.db.execute("DELETE FROM incidents WHERE condition = ?", (condition,))
+
+    # unprotected trade alerts (once per trade, persisted across restarts) ---------------
+    def claim_unprotected_trade(self, trade_id: str, instrument: str | None = None) -> bool:
+        """Record that `trade_id` was alerted as unprotected. True only on first claim."""
+        tid = str(trade_id)
+        with self.transaction() as db:
+            changed = db.execute(
+                "INSERT OR IGNORE INTO unprotected_alerts (trade_id, instrument, alerted_at) "
+                "VALUES (?, ?, ?)",
+                (tid, instrument, utcnow()),
+            ).rowcount
+        return changed > 0
+
+    def commit_unprotected_trade_alert(
+        self,
+        trade_id: str,
+        instrument: str | None,
+        recipients,
+        subject: str,
+        body: str,
+    ) -> bool:
+        """Atomically claim `trade_id` and enqueue its alert once per trade."""
+        tid = str(trade_id)
+        with self.transaction() as db:
+            changed = db.execute(
+                "INSERT OR IGNORE INTO unprotected_alerts (trade_id, instrument, alerted_at) "
+                "VALUES (?, ?, ?)",
+                (tid, instrument, utcnow()),
+            ).rowcount
+            if changed > 0 and recipients:
+                self.enqueue(
+                    db,
+                    recipients,
+                    subject,
+                    body,
+                    f"oanda-unprotected-{tid}",
+                    priority=PRIORITY_HIGH,
+                    kind="unprotected_trade",
+                )
+        return changed > 0
 
     # alerts -----------------------------------------------------------------------------
     def add_alert(

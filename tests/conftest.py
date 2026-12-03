@@ -94,6 +94,7 @@ async def broker():
         timestamp=now.isoformat(),
         pending=[],
         positions=[],
+        open_trades=[],
         posted=[],
         puts=[],
         account={
@@ -130,6 +131,9 @@ async def broker():
     )
     respx.get(BASE + ACCOUNT + "/openPositions").mock(
         side_effect=lambda r: httpx.Response(200, json={"positions": state.positions})
+    )
+    respx.get(BASE + ACCOUNT + "/openTrades").mock(
+        side_effect=lambda r: httpx.Response(200, json={"trades": state.open_trades})
     )
 
     def pricing(request):

@@ -39,6 +39,7 @@ from .events import (
     OrderInfo,
     body_for,
     classify,
+    display,
     is_late,
     subject_for,
 )
@@ -152,6 +153,91 @@ class TransactionListener:
             # First run: start from now; never flood bots with old history.
             self.store.advance_checkpoint(int(summary["lastTransactionID"]))
         self.reset_to_cursor()
+        await self.reconcile_unprotected_trades()
+
+    @staticmethod
+    def _is_trade_unprotected(trade: dict) -> bool:
+        if trade.get("state") != "OPEN":
+            return False
+        return not (
+            trade.get("stopLossOrder")
+            or trade.get("guaranteedStopLossOrder")
+            or trade.get("trailingStopLossOrder")
+        )
+
+    def _emit_unprotected_trade(self, trade: dict, *, source: str):
+        trade_id = trade.get("id")
+        if not trade_id:
+            return
+        instrument = trade.get("instrument")
+        instruments = {instrument} if instrument else set()
+        recipients = self.store.recipients({"unprotected_trade"}, instruments)
+        units = trade.get("currentUnits") or "?"
+        price = trade.get("price") or "?"
+        side = "short" if str(units).startswith("-") else "long"
+        subject = (
+            f"{display(instrument)} unprotected trade {trade_id}: no stop-loss or trailing stop"
+        )
+        body = "\n".join(
+            [
+                "OANDA practice-account warning (informational notification from oanda-listener).",
+                "",
+                f"Instrument: {instrument or 'unknown'}",
+                f"Trade ID: {trade_id}",
+                f"Side / Units: {side} ({units})",
+                f"Entry Price: {price}",
+                f"Detection: {source}",
+                "Status: Open trade has NO fixed stop-loss, guaranteed stop, or trailing stop.",
+                "Action: Attach a protective stop-loss or trailing stop (or close the trade).",
+                "",
+                "No reply is needed. The listener is read-only and never trades.",
+            ]
+        )
+        self.store.commit_unprotected_trade_alert(
+            str(trade_id), instrument, recipients, subject, body
+        )
+
+    async def reconcile_unprotected_trades(self):
+        """Startup read-only check: alert once per open trade that has no stop."""
+        try:
+            raw = await self.rest.get("/openTrades")
+            trades = raw.get("trades") or []
+        except (BrokerError, httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+            log.warning("startup_unprotected_check_failed error=%s", type(exc).__name__)
+            return
+        for trade in trades:
+            if isinstance(trade, dict) and self._is_trade_unprotected(trade):
+                self._emit_unprotected_trade(trade, source="startup open-trades reconciliation")
+
+    async def _check_group_unprotected_trades(self, group: Group):
+        """Verify live trade protection for opened trades or trades whose stop was cancelled."""
+        candidate_ids: set[str] = set()
+        for event in group.events:
+            if event.type == "ORDER_FILL":
+                opened = event.raw.get("tradeOpened")
+                if isinstance(opened, dict) and opened.get("tradeID"):
+                    candidate_ids.add(str(opened["tradeID"]))
+            elif event.type == "ORDER_CANCEL":
+                reason = event.raw.get("reason")
+                info = event.order or OrderInfo()
+                if (
+                    reason not in {"LINKED_TRADE_CLOSED", "CLIENT_REQUEST_REPLACED"}
+                    and info.type
+                    in {
+                        "STOP_LOSS_ORDER",
+                        "GUARANTEED_STOP_LOSS_ORDER",
+                        "TRAILING_STOP_LOSS_ORDER",
+                    }
+                    and info.trade_id
+                ):
+                    candidate_ids.add(str(info.trade_id))
+        for tid in sorted(candidate_ids, key=lambda x: int(x) if x.isdigit() else 0):
+            try:
+                trade = (await self.rest.get(f"/trades/{broker_id(tid)}"))["trade"]
+            except (BrokerError, SafetyError, KeyError, httpx.HTTPError, ValueError):
+                continue
+            if isinstance(trade, dict) and self._is_trade_unprotected(trade):
+                self._emit_unprotected_trade(trade, source="live transaction check")
 
     async def connect_once(self):
         self.needs_replay = True  # anything may have happened while disconnected
@@ -672,6 +758,7 @@ class TransactionListener:
                 kind=kind,
             )
             self.grouper.remove(group)
+            await self._check_group_unprotected_trades(group)
 
 
 async def ticker(interval, action, stop: asyncio.Event, sleep=asyncio.sleep):

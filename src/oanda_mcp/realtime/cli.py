@@ -376,7 +376,7 @@ def build_parser():
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("run", help="run the listener (default)").set_defaults(func=command_run)
     commands.add_parser(
-        "migrate", help="atomically migrate listener database schema v1 -> v2 (idempotent)"
+        "migrate", help="atomically migrate listener database schema v1/v2 -> v3 (idempotent)"
     ).set_defaults(func=command_migrate)
     commands.add_parser("status", help="print listener status as JSON").set_defaults(
         func=command_status

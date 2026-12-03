@@ -16,6 +16,8 @@ _OPTIONAL_ENV_FIELDS = {
     "allowed_instruments",
     "max_open_positions",
     "max_daily_loss",
+    "max_total_open_risk",
+    "max_total_open_risk_pct_nav",
     "bot_name",
     "action_journal_path",
 }
@@ -90,6 +92,8 @@ class Settings(BaseModel):
         "realized_plus_unrealized_drawdown"
     )
     daily_loss_include_prospective: bool = False
+    max_total_open_risk: Decimal | None = Field(default=None, gt=0)
+    max_total_open_risk_pct_nav: Decimal | None = Field(default=None, gt=0, le=100)
     approval_max_drift_pips: Decimal = Field(default=Decimal("25"), ge=0)
     autonomy: Literal["off", "protective"] = "off"
     bot_name: str | None = None

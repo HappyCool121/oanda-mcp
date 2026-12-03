@@ -112,6 +112,13 @@ def create_server(settings: Settings | None = None, store_path=None):
         return clean(await service.get_positions(instrument))
 
     @app.tool(annotations=read)
+    async def get_risk_snapshot() -> dict:
+        """Read-only open-risk snapshot across all open trades and pending entry orders:
+        risk per trade, per pending entry, per instrument, and in total (in account currency
+        and % NAV), plus unprotected trades and cap headroom."""
+        return clean(await service.get_risk_snapshot())
+
+    @app.tool(annotations=read)
     async def get_daily_summary(
         start: str | None = None,
         end: str | None = None,

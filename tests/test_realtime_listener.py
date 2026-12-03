@@ -133,6 +133,9 @@ async def harness(tmp_path):
             200, json={"account": {"currency": "SGD", "lastTransactionID": "100"}}
         )
     )
+    respx.get(BASE + ACCOUNT + "/openTrades").mock(
+        return_value=httpx.Response(200, json={"trades": []})
+    )
     yield state
     await rest.close()
     store.close()
@@ -164,6 +167,9 @@ def mock_sinceid(state, transactions, page_size=None, last="auto"):
         return httpx.Response(404, json={})
 
     respx.get(BASE + ACCOUNT + "/summary").mock(side_effect=summary)
+    respx.get(BASE + ACCOUNT + "/openTrades").mock(
+        return_value=httpx.Response(200, json={"trades": []})
+    )
     respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(side_effect=idrange)
     respx.get(url__regex=BASE + ACCOUNT + r"/transactions/\d+$").mock(side_effect=one)
     return state["replays"]

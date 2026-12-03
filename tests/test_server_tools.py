@@ -17,6 +17,7 @@ TOOLS = {
     "get_account",
     "get_orders",
     "get_positions",
+    "get_risk_snapshot",
     "get_daily_summary",
     "prepare_order",
     "place_order",

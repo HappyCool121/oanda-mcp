@@ -18,6 +18,7 @@ from .models import Absolute, OrderIntent, Size
 from .outcomes import execution_result
 from .pnl import compute_daily_loss, fetch_period_pnl, format_rfc3339, trading_day_start
 from .pricing import dec, price, reference, require_fresh, round_price, timestamp
+from .risk import compute_risk_snapshot
 from .safety import SafetyError, mutation_allowed
 from .sizing import calculate_size, conversion, risk_budget, validate_limits
 
@@ -423,6 +424,8 @@ class Orders:
             "max_daily_loss": settings.max_daily_loss,
             "daily_loss_mode": settings.daily_loss_mode,
             "daily_loss_include_prospective": settings.daily_loss_include_prospective,
+            "max_total_open_risk": settings.max_total_open_risk,
+            "max_total_open_risk_pct_nav": settings.max_total_open_risk_pct_nav,
             "bypassed_pure_reducing": is_pure_reducing,
         }
         if is_pure_reducing:
@@ -516,6 +519,69 @@ class Orders:
                     "daily_loss_used": daily_loss,
                     "daily_loss_remaining": max(Decimal("0"), settings.max_daily_loss - daily_loss),
                     "daily_loss_window_start": format_rfc3339(start_utc),
+                }
+            )
+
+        # 4. Total open-risk cap (optional; unset by default)
+        if (
+            settings.max_total_open_risk is not None
+            or settings.max_total_open_risk_pct_nav is not None
+        ):
+            raw_trades = await self.client.get("/openTrades")
+            open_trades = raw_trades.get("trades", [])
+            if not isinstance(open_trades, list):
+                raise SafetyError("Malformed broker /openTrades response")
+            if pending_orders is None:
+                raw_pending = await self.client.get("/pendingOrders")
+                pending_orders = raw_pending.get("orders", [])
+                if not isinstance(pending_orders, list):
+                    raise SafetyError("Malformed broker /pendingOrders response")
+            if settings.max_total_open_risk_pct_nav is not None:
+                raw_nav = account.get("NAV")
+                nav = dec(raw_nav) if raw_nav is not None else Decimal("0")
+                if nav <= 0:
+                    raise SafetyError(
+                        "Account NAV must be positive for MAX_TOTAL_OPEN_RISK_PCT_NAV"
+                    )
+            snap = await compute_risk_snapshot(
+                self.client,
+                account=account,
+                open_trades=open_trades,
+                pending_orders=pending_orders,
+                settings=settings,
+                exclude_order_id=exclude_order_id,
+            )
+            if snap["has_unprotected"]:
+                trade_ids = [t["trade_id"] for t in snap["unprotected_trades"]]
+                order_ids = [o["order_id"] for o in snap["unprotected_pending_orders"]]
+                details = []
+                if trade_ids:
+                    details.append(f"open trade(s) {', '.join(trade_ids)}")
+                if order_ids:
+                    details.append(f"pending entry order(s) {', '.join(order_ids)}")
+                raise SafetyError(
+                    f"Unprotected {' and '.join(details)} have no stop-loss or trailing stop "
+                    "(unlimited risk); blocking new entry while total open-risk cap is set"
+                )
+            effective_cap = snap["caps"]["effective_cap"]
+            projected = snap["total_open_risk"] + modeled_stop_risk
+            currency = snap["currency"]
+            if effective_cap is not None and projected > effective_cap:
+                raise SafetyError(
+                    f"Total open risk ({snap['total_open_risk']} {currency}) plus prospective "
+                    f"order risk ({modeled_stop_risk} {currency}) = {projected} {currency} "
+                    f"exceeds MAX_TOTAL_OPEN_RISK effective cap ({effective_cap} {currency})"
+                )
+            summary.update(
+                {
+                    "total_open_risk": snap["total_open_risk"],
+                    "projected_total_open_risk": projected,
+                    "open_risk_effective_cap": effective_cap,
+                    "open_risk_headroom": (
+                        max(Decimal("0"), effective_cap - projected)
+                        if effective_cap is not None
+                        else None
+                    ),
                 }
             )
 
