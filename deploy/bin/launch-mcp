@@ -5,6 +5,7 @@ set -eu
 home_dir="${OANDA_MCP_HOME:-$HOME/.local/share/oanda-mcp}"
 credentials="${OANDA_CREDENTIALS_FILE:-$HOME/.config/oanda-mcp/practice.env}"
 caller_disabled="${OANDA_TRADING_DISABLED:-1}"
+caller_autonomy="${OANDA_AUTONOMY:-off}"
 if [ -n "${OANDA_CONFIG_FILE:-}" ]; then
     guardrails="$OANDA_CONFIG_FILE"
     guardrails_required=1
@@ -44,6 +45,14 @@ if [ "$caller_disabled" != "0" ]; then
 else
     export OANDA_TRADING_DISABLED="${OANDA_TRADING_DISABLED:-1}"
 fi
-# Same database as the listener, so subscribe/alert/status tools see its state.
+# guardrails.env can only downgrade autonomy (protective -> off), never enable it for a caller
+# that did not opt in via OANDA_AUTONOMY=protective.
+if [ "$caller_autonomy" != "protective" ]; then
+    export OANDA_AUTONOMY=off
+else
+    export OANDA_AUTONOMY="${OANDA_AUTONOMY:-protective}"
+fi
+# Same database and action journal directory as the stable install.
 export OANDA_LISTENER_DB="${OANDA_LISTENER_DB:-$home_dir/listener.sqlite3}"
+export OANDA_ACTION_JOURNAL_PATH="${OANDA_ACTION_JOURNAL_PATH:-$home_dir/action-journal.jsonl}"
 exec "$home_dir/current/venv/bin/oanda-mcp"
