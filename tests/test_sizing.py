@@ -11,9 +11,9 @@ async def test_risk_sizing_math_and_rr(broker, intent_data):
     intent_data["size"] = {"kind": "risk", "risk_amount": "100", "currency": "USD"}
     intent_data["stop_loss"]["value"] = "0.002"
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    assert result["preview"]["quantity"] == Decimal("43478")
-    assert result["preview"]["risk_amount"] == Decimal("86.95600")
-    assert result["preview"]["modeled_stop_risk"] == Decimal("99.99940")
+    assert result["preview"]["quantity"] == Decimal("32258")
+    assert result["preview"]["risk_amount"] == Decimal("64.51600")
+    assert result["preview"]["modeled_stop_risk"] == Decimal("99.99980")
     assert result["preview"]["risk_reward"] == Decimal("3")
 
 
@@ -25,8 +25,8 @@ async def test_non_account_quote_conversion_and_rounding(broker, intent_data):
     ]
     intent_data["size"] = {"kind": "risk", "risk_amount": "1", "currency": "EUR"}
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    assert result["preview"]["quantity"] == Decimal("854")
-    assert result["preview"]["modeled_stop_risk"] == Decimal("0.99918")
+    assert result["preview"]["quantity"] == Decimal("529")
+    assert result["preview"]["modeled_stop_risk"] == Decimal("0.99981")
 
 
 async def test_missing_conversion_fails_closed(broker, intent_data):
@@ -44,10 +44,10 @@ async def test_currency_mismatch_refused(broker, intent_data):
 async def test_percent_nav_risk_and_default_risk(broker, intent_data):
     intent_data["size"] = {"kind": "percent_nav", "percent": "0.25"}
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    assert result["preview"]["modeled_stop_risk"] == Decimal("24.999")
+    assert result["preview"]["modeled_stop_risk"] == Decimal("24.99840")
     intent_data["size"] = {"kind": "risk"}
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    assert result["preview"]["modeled_stop_risk"] == Decimal("24.999")
+    assert result["preview"]["modeled_stop_risk"] == Decimal("24.99840")
 
 
 async def test_default_units(broker, intent_data):
@@ -138,7 +138,7 @@ async def test_cap_errors_include_actual_vs_limit_without_leaking_balance_or_id(
     with pytest.raises(SafetyError) as err:
         await broker.service.orders.prepare(OrderIntent(**intent_data))
     text = str(err.value)
-    assert "230" in text and "100" in text
+    assert "310" in text and "100" in text
     assert "secret-acct-999" not in text and "98765.43" not in text
 
     intent_data["size"] = {"kind": "units", "units": "1000"}
@@ -147,7 +147,7 @@ async def test_cap_errors_include_actual_vs_limit_without_leaking_balance_or_id(
     with pytest.raises(SafetyError) as err:
         await broker.service.orders.prepare(OrderIntent(**intent_data))
     text = str(err.value)
-    assert "100600.3" in text and "100000" in text
+    assert "100601.1" in text and "100000" in text
     assert "secret-acct-999" not in text and "98765.43" not in text
 
     broker.account["positionValue"] = "0"

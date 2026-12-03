@@ -36,10 +36,10 @@ From the tool result, retain:
 - `preview_table` (human-readable Markdown table)
 - `canonical_intent` (resolved instrument name + preserved relative exits / `expires_in_seconds`)
 - `approval_context.reference_price`
-- `approval_context.default_max_drift_pips`
+- `approval_context.default_max_drift_pct` (and instrument-scaled `approval_context.default_max_drift_pips`)
 - `approval_context.repricing_mode` (`relative_exits`, `fixed_exits`, or `mixed`)
 
-> Do **not** rely on the initial `confirmation_token` surviving until the owner taps Approve — tokens expire quickly (default 120s) and are bound to the initial quote. Instead, store `canonical_intent`, `reference_price`, and `default_max_drift_pips` on the Orca Item and re-prepare live when the owner approves.
+> Do **not** rely on the initial `confirmation_token` surviving an arbitrarily long wait — single-use tokens expire (default 300s / 5 minutes) and market tokens stay bound to the prepared `priceBound`. Instead, store `canonical_intent`, `reference_price`, and `default_max_drift_pct` (or `default_max_drift_pips` in legacy pip mode) on the Orca Item and re-prepare live when the owner approves. For fixed-price pending `LIMIT`/`STOP` orders, `place_order` does not reject on spot drift (entry side crossing, expiry, margin, and guardrails remain enforced), and `reference_price` is optional on re-prepare unless you explicitly want a spot-drift guard.
 
 ### Step 2 — Create the Orca Item and ask for one-tap approval
 
@@ -66,7 +66,7 @@ ITEM_JSON=$(orca bot item add \
     "size": {"kind": "risk", "risk_amount": "25"}
   },
   "reference_price": "1.10000",
-  "default_max_drift_pips": "25"
+  "default_max_drift_pct": "0.30"
 }
 ```
 EOF
@@ -78,7 +78,7 @@ Extract the item ID `<id>` from `ITEM_JSON`, then move it to `needs-you` with on
 ```sh
 orca bot item set <id> \
   --status needs-you \
-  --comment "Ready on practice account. Approve will re-check live price (max 25 pips drift) and guardrails, then submit." \
+  --comment "Ready on practice account. Approve will re-check live price (max 0.30% drift) and guardrails, then submit." \
   --ask "Place this practice order?" \
   --option "Approve | Re-prepare live within drift cap and submit" \
   --option "Reject | Cancel trade proposal"
@@ -89,16 +89,17 @@ orca bot item set <id> \
 #### If the owner chooses **Approve**
 
 1. **Check item state first (idempotency):** run `orca bot item show <id>`. If the item is already `done` or `canceled`, stop immediately and do **not** submit a trade.
-2. **Parse the fenced JSON block** from the item description (`canonical_intent`, `reference_price`, `default_max_drift_pips`).
+2. **Parse the fenced JSON block** from the item description (`canonical_intent`, `reference_price`, `default_max_drift_pct` or legacy `default_max_drift_pips`).
 3. **Live re-prepare with drift check and item dedup:**
    ```json
    {
      "intent": "<canonical_intent>",
      "reference_price": "<reference_price>",
-     "max_drift_pips": "<default_max_drift_pips>",
+     "max_drift_pct": "<default_max_drift_pct>",
      "approval_item_id": "orca-item-<id>"
    }
    ```
+   *(If the server is running in legacy pip mode where `default_max_drift_pct` is `null`, pass `"max_drift_pips": "<default_max_drift_pips>"` instead, or omit both to use the server default. For fixed-price `LIMIT`/`STOP` orders, you may omit `reference_price` if spot drift should not block a still-valid entry.)*
 4. **Branch on the re-prepare result:**
    - **Success:** immediately call `place_order({"confirmation_token": "<new_token>"})`.
      - If `place_order` succeeds (`reconciliation_required: false`): close the item with `orca bot item done <id>` and record the broker status, order ID, trade ID(s), and fill/entry price.

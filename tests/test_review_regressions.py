@@ -18,7 +18,7 @@ from .conftest import ACCOUNT, BASE
 
 @pytest.mark.parametrize(
     ("override", "margin"),
-    [(None, "22.006"), ("0.01", "22.006"), ("0.04", "44.012")],
+    [(None, "22.022"), ("0.01", "22.022"), ("0.04", "44.044")],
 )
 async def test_optional_margin_override_preserves_instrument_floor(
     broker, intent_data, override, margin
@@ -43,20 +43,23 @@ async def test_supplied_invalid_margin_override_fails_closed(broker, intent_data
 
 
 @pytest.mark.parametrize(
-    ("direction", "bound", "notional_price"),
-    [("buy", "1.10030", "1.10030"), ("sell", "1.09960", "1.09990")],
+    ("direction", "bound", "notional_price", "qty", "risk", "adverse_risk"),
+    [
+        ("buy", "1.10110", "1.10110", 47619, Decimal("47.619"), Decimal("99.9999")),
+        ("sell", "1.09881", "1.09990", 47846, Decimal("47.846"), Decimal("99.99814")),
+    ],
 )
 async def test_market_size_models_bound_risk_and_higher_notional(
-    broker, intent_data, direction, bound, notional_price
+    broker, intent_data, direction, bound, notional_price, qty, risk, adverse_risk
 ):
     intent_data.update(direction=direction, size={"kind": "risk", "risk_amount": "100"})
     orders = broker.service.orders
     prepared = await orders.prepare(OrderIntent(**intent_data))
     preview = prepared["preview"]
     assert prepared["order_request"]["order"]["priceBound"] == bound
-    assert preview["quantity"] == 76923
-    assert preview["risk_amount"] == Decimal("76.923")
-    assert preview["modeled_stop_risk"] == Decimal("99.9999")
+    assert preview["quantity"] == qty
+    assert preview["risk_amount"] == risk
+    assert preview["modeled_stop_risk"] == adverse_risk
     assert preview["modeled_notional"] == Decimal(notional_price) * preview["quantity"]
     assert preview["modeled_margin"] == preview["modeled_notional"] * Decimal("0.02")
     await orders.place(prepared["confirmation_token"])

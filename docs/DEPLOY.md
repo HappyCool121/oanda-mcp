@@ -134,9 +134,12 @@ DAILY_LOSS_INCLUDE_PROSPECTIVE=0
 MAX_TOTAL_OPEN_RISK=
 MAX_TOTAL_OPEN_RISK_PCT_NAV=
 
-# Per-trade & one-tap approval limits
+# Per-trade, entry drift, market slippage bound, and preview confirmation TTL
 MAX_RISK_PER_TRADE=100
-APPROVAL_MAX_DRIFT_PIPS=25
+PRICE_DRIFT_TOLERANCE_PCT=0.25
+APPROVAL_MAX_DRIFT_PCT=0.30
+MARKET_PRICE_BOUND_PCT=0.10
+CONFIRMATION_TTL_SECONDS=300
 EOF
 chmod 600 ~/.config/oanda-mcp/guardrails.env
 ```

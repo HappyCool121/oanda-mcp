@@ -13,6 +13,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from .autonomy import build_client_extensions, resolve_bot_name, validate_strategy
 from .client import RECONCILE, BrokerError, OANDAClient, UnknownMutation
+from .config import MAX_DRIFT_BOUND_PCT
 from .instruments import Instruments
 from .models import Absolute, OrderIntent, Size
 from .outcomes import execution_result
@@ -27,12 +28,15 @@ ENTRY_ORDER_TYPES = frozenset({"LIMIT", "STOP", "MARKET_IF_TOUCHED"})
 CONFIRMATION_REQUIRED = (
     "Show the preview table and obtain explicit user approval before place_order. "
     "For Orca one-tap approval: create an Orca Item with preview_table plus a fenced JSON "
-    "block containing canonical_intent, reference_price, and default_max_drift_pips "
-    "(from approval_context), and set --status needs-you with Approve and Reject buttons. "
+    "block containing canonical_intent, reference_price, and default_max_drift_pct "
+    "(or default_max_drift_pips in legacy pip mode, from approval_context), and set "
+    "--status needs-you with Approve and Reject buttons. "
     "On Approve, verify the item is not already done/canceled, call "
     "prepare_order(intent=canonical_intent, reference_price=reference_price, "
-    'max_drift_pips=default_max_drift_pips, approval_item_id="orca-item-<id>") and '
-    "immediately call place_order(confirmation_token=...); if re-prepare fails "
+    'max_drift_pct=default_max_drift_pct, approval_item_id="orca-item-<id>") '
+    "(or max_drift_pips=default_max_drift_pips in legacy pip mode; reference_price is "
+    "optional for fixed-price LIMIT/STOP orders) and immediately call "
+    "place_order(confirmation_token=...); if re-prepare fails "
     "(drift, guardrail, or margin), place nothing and re-ask on the item."
 )
 
@@ -266,6 +270,17 @@ def _validate_reference_price(value) -> Decimal | None:
     return parsed
 
 
+def _format_decimal(value: Decimal) -> str:
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _clean_decimal(value: Decimal) -> Decimal:
+    return Decimal(_format_decimal(value))
+
+
 def _validate_max_drift_pips(value) -> Decimal | None:
     if value is None:
         return None
@@ -276,6 +291,59 @@ def _validate_max_drift_pips(value) -> Decimal | None:
     if parsed < 0:
         raise SafetyError("max_drift_pips must be >= 0")
     return parsed
+
+
+def _validate_max_drift_pct(value) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        parsed = dec(value)
+    except (ArithmeticError, SafetyError):
+        raise SafetyError("max_drift_pct must be a non-negative finite number") from None
+    if parsed < 0 or parsed > MAX_DRIFT_BOUND_PCT:
+        raise SafetyError(f"max_drift_pct must be between 0 and {MAX_DRIFT_BOUND_PCT}")
+    return parsed
+
+
+def _compute_market_price_bound(
+    entry: Decimal, direction: str, spec, bound_pct: Decimal
+) -> Decimal:
+    """Compute OANDA market priceBound from MARKET_PRICE_BOUND_PCT with conservative rounding."""
+    sign = Decimal(1) if direction == "buy" else Decimal(-1)
+    bound_distance = entry * bound_pct / Decimal("100")
+    return (entry + sign * bound_distance).quantize(
+        Decimal(1).scaleb(-spec.display_precision),
+        rounding=ROUND_FLOOR if sign > 0 else ROUND_CEILING,
+    )
+
+
+def _resolve_drift_spec(
+    base_price: Decimal,
+    spec,
+    *,
+    mode: str,
+    pct: Decimal | None = None,
+    pips: Decimal | None = None,
+) -> dict:
+    pip_size = Decimal(1).scaleb(spec.pip_location)
+    if mode == "pct":
+        assert pct is not None
+        limit_price = base_price * pct / Decimal("100")
+        limit_pips = limit_price / pip_size
+        return {
+            "mode": "pct",
+            "pct": pct,
+            "pips": limit_pips,
+            "price": limit_price,
+        }
+    assert pips is not None
+    limit_price = pips * pip_size
+    return {
+        "mode": "pips",
+        "pct": None,
+        "pips": pips,
+        "price": limit_price,
+    }
 
 
 @dataclass
@@ -591,6 +659,47 @@ class Orders:
 
         return summary
 
+    def _resolve_place_drift(self, base_price: Decimal, spec) -> dict:
+        if self.settings.price_drift_mode == "pct":
+            return _resolve_drift_spec(
+                base_price,
+                spec,
+                mode="pct",
+                pct=self.settings.price_drift_tolerance_pct,
+            )
+        return _resolve_drift_spec(
+            base_price,
+            spec,
+            mode="pips",
+            pips=self.settings.price_drift_tolerance,
+        )
+
+    def _resolve_approval_drift(
+        self,
+        base_price: Decimal,
+        spec,
+        *,
+        max_drift_pips: Decimal | None = None,
+        max_drift_pct: Decimal | None = None,
+    ) -> dict:
+        if max_drift_pct is not None:
+            return _resolve_drift_spec(base_price, spec, mode="pct", pct=max_drift_pct)
+        if max_drift_pips is not None:
+            return _resolve_drift_spec(base_price, spec, mode="pips", pips=max_drift_pips)
+        if self.settings.approval_drift_mode == "pct":
+            return _resolve_drift_spec(
+                base_price,
+                spec,
+                mode="pct",
+                pct=self.settings.approval_max_drift_pct,
+            )
+        return _resolve_drift_spec(
+            base_price,
+            spec,
+            mode="pips",
+            pips=self.settings.approval_max_drift_pips,
+        )
+
     async def _build(
         self,
         intent: OrderIntent,
@@ -598,11 +707,16 @@ class Orders:
         *,
         reference_price: Decimal | None = None,
         max_drift_pips: Decimal | None = None,
+        max_drift_pct: Decimal | None = None,
         strategy: str | None = None,
         bot: str | None = None,
     ):
+        if max_drift_pips is not None and max_drift_pct is not None:
+            raise SafetyError("Specify either max_drift_pct or max_drift_pips, not both")
         if max_drift_pips is not None and reference_price is None:
             raise SafetyError("max_drift_pips requires reference_price")
+        if max_drift_pct is not None and reference_price is None:
+            raise SafetyError("max_drift_pct requires reference_price")
         resolved_bot = resolve_bot_name(self.settings, bot if bot is not None else intent.bot)
         clean_strategy = validate_strategy(strategy if strategy is not None else intent.strategy)
         spec, alias_note = await self.instruments.resolve(intent.instrument)
@@ -610,17 +724,29 @@ class Orders:
         require_fresh(quote)
         exec_price = quote["ask"] if intent.direction == "buy" else quote["bid"]
         if reference_price is not None:
-            pip_size = Decimal(1).scaleb(spec.pip_location)
-            move_pips = abs(exec_price - reference_price) / pip_size
-            limit = (
-                max_drift_pips
-                if max_drift_pips is not None
-                else self.settings.approval_max_drift_pips
+            approval_drift = self._resolve_approval_drift(
+                reference_price,
+                spec,
+                max_drift_pips=max_drift_pips,
+                max_drift_pct=max_drift_pct,
             )
-            if move_pips > limit:
+            move_price = abs(exec_price - reference_price)
+            if move_price > approval_drift["price"]:
+                pip_size = Decimal(1).scaleb(spec.pip_location)
+                move_pips = move_price / pip_size
+                move_pct = (move_price / reference_price) * Decimal("100")
+                if approval_drift["mode"] == "pct":
+                    raise SafetyError(
+                        f"Price drifted {_format_decimal(move_pips)} pips ({move_pct:.4f}%) "
+                        f"from reference_price {reference_price} to current {exec_price} "
+                        f"(limit {approval_drift['pct']}% = "
+                        f"{_format_decimal(approval_drift['pips'])} pips); "
+                        "obtain fresh confirmation"
+                    )
                 raise SafetyError(
-                    f"Price drifted {move_pips:f} pips from reference_price {reference_price} "
-                    f"to current {exec_price} (limit {limit} pips); obtain fresh confirmation"
+                    f"Price drifted {_format_decimal(move_pips)} pips ({move_pct:.4f}%) "
+                    f"from reference_price {reference_price} to current {exec_price} "
+                    f"(limit {approval_drift['pips']} pips); obtain fresh confirmation"
                 )
         account_snapshot = await self.client.get("/summary")
         account = account_snapshot["account"]
@@ -667,10 +793,8 @@ class Orders:
         if intent.order_type == "market":
             if stop is not None:
                 validate_market_stop(intent.direction, stop, quote)
-            drift = self.settings.price_drift_tolerance * Decimal(1).scaleb(spec.pip_location)
-            bound = (entry + sign * drift).quantize(
-                Decimal(1).scaleb(-spec.display_precision),
-                rounding=ROUND_FLOOR if sign > 0 else ROUND_CEILING,
+            bound = _compute_market_price_bound(
+                entry, intent.direction, spec, self.settings.market_price_bound_pct
             )
             order["priceBound"] = str(bound)
         else:
@@ -750,6 +874,31 @@ class Orders:
         raw_nav = account.get("NAV")
         nav = dec(raw_nav) if raw_nav is not None else Decimal("0")
         modeled_risk_pct_nav = round_price(modeled_stop_risk / nav * 100, 2) if nav > 0 else None
+        is_pending_entry = order["type"] in ENTRY_ORDER_TYPES
+        place_drift = None if is_pending_entry else self._resolve_place_drift(exec_price, spec)
+        default_approval_drift = self._resolve_approval_drift(exec_price, spec)
+        price_bound_val = dec(order["priceBound"]) if order.get("priceBound") is not None else None
+        market_bound_pct = (
+            self.settings.market_price_bound_pct if intent.order_type == "market" else None
+        )
+        drift_protection = {
+            "spot_drift_enforced_on_place": not is_pending_entry,
+            "place_drift_mode": place_drift["mode"] if place_drift else None,
+            "place_drift_limit_pct": place_drift["pct"] if place_drift else None,
+            "place_drift_limit_pips": (
+                _clean_decimal(place_drift["pips"]) if place_drift else None
+            ),
+            "place_drift_limit_price": (
+                _clean_decimal(place_drift["price"]) if place_drift else None
+            ),
+            "market_price_bound_pct": market_bound_pct,
+            "market_price_bound": price_bound_val if intent.order_type == "market" else None,
+            "approval_drift_mode": default_approval_drift["mode"],
+            "approval_drift_limit_pct": default_approval_drift["pct"],
+            "approval_drift_limit_pips": _clean_decimal(default_approval_drift["pips"]),
+            "approval_drift_limit_price": _clean_decimal(default_approval_drift["price"]),
+            "confirmation_ttl_seconds": self.settings.confirmation_ttl_seconds,
+        }
         preview = {
             "instrument": spec.name,
             "alias_note": alias_note,
@@ -757,6 +906,8 @@ class Orders:
             "order_type": intent.order_type,
             "reference_used": reference_used,
             "entry": entry,
+            "price_bound": price_bound_val,
+            "market_price_bound_pct": market_bound_pct,
             "take_profit": take,
             "stop_loss": stop,
             "trailing_stop_pips": trailing_pips,
@@ -773,6 +924,7 @@ class Orders:
             "risk_budget": budget,
             "position_effect": effect,
             "guardrails": guardrails,
+            "drift_protection": drift_protection,
             "currency": account["currency"],
             "risk_reward": rr,
             "market_price_at_prepare": exec_price,
@@ -794,12 +946,18 @@ class Orders:
         approval_item_id: str | None = None,
         strategy: str | None = None,
         bot: str | None = None,
+        max_drift_pct: Decimal | str | None = None,
     ):
         # Preparation is read-only even with the kill switch engaged.
         ref_price = _validate_reference_price(reference_price)
         max_drift = _validate_max_drift_pips(max_drift_pips)
+        max_drift_pct_val = _validate_max_drift_pct(max_drift_pct)
+        if max_drift is not None and max_drift_pct_val is not None:
+            raise SafetyError("Specify either max_drift_pct or max_drift_pips, not both")
         if max_drift is not None and ref_price is None:
             raise SafetyError("max_drift_pips requires reference_price")
+        if max_drift_pct_val is not None and ref_price is None:
+            raise SafetyError("max_drift_pct requires reference_price")
         item_id = _validate_approval_item_id(approval_item_id)
         if item_id and item_id in self.placed_approval_ids:
             raise SafetyError(f"Approval item {item_id} was already submitted; refusing duplicate")
@@ -808,6 +966,7 @@ class Orders:
             intent,
             reference_price=ref_price,
             max_drift_pips=max_drift,
+            max_drift_pct=max_drift_pct_val,
             strategy=strategy,
             bot=bot,
         )
@@ -828,10 +987,20 @@ class Orders:
             canonical_updates["bot"] = bot
         canonical = intent.model_copy(update=canonical_updates)
         canonical_intent = canonical.model_dump(mode="json", exclude_none=True)
+        dp = preview["drift_protection"]
         approval_context = {
             "prepared_at": prepared_at.isoformat(),
             "reference_price": str(preview["market_price_at_prepare"]),
-            "default_max_drift_pips": str(self.settings.approval_max_drift_pips),
+            "default_max_drift_mode": dp["approval_drift_mode"],
+            "default_max_drift_pct": (
+                str(dp["approval_drift_limit_pct"])
+                if dp["approval_drift_limit_pct"] is not None
+                else None
+            ),
+            "default_max_drift_pips": _format_decimal(dp["approval_drift_limit_pips"]),
+            "default_max_drift_price": _format_decimal(dp["approval_drift_limit_price"]),
+            "spot_drift_enforced_on_place": dp["spot_drift_enforced_on_place"],
+            "confirmation_ttl_seconds": self.settings.confirmation_ttl_seconds,
             "repricing_mode": _repricing_mode(intent),
         }
         return {
@@ -864,15 +1033,32 @@ class Orders:
                     "refusing duplicate"
                 )
             preview, payload = prepared.preview, prepared.payload
+            order = payload["order"]
             spec, _ = await self.instruments.resolve(preview["instrument"])
             quote = await price(self.client, spec, self.clock())
             require_fresh(quote)
             current = quote["ask"] if preview["direction"] == "buy" else quote["bid"]
-            drift = self.settings.price_drift_tolerance * Decimal(1).scaleb(spec.pip_location)
-            if abs(current - preview["market_price_at_prepare"]) > drift:
-                raise SafetyError(
-                    "Price drift exceeds tolerance; obtain a fresh prepare and confirmation"
-                )
+            is_pending_entry = order["type"] in ENTRY_ORDER_TYPES
+            if not is_pending_entry:
+                base_price = preview["market_price_at_prepare"]
+                place_drift = self._resolve_place_drift(base_price, spec)
+                move_price = abs(current - base_price)
+                if move_price > place_drift["price"]:
+                    pip_size = Decimal(1).scaleb(spec.pip_location)
+                    move_pips = move_price / pip_size
+                    move_pct = (move_price / base_price) * Decimal("100")
+                    if place_drift["mode"] == "pct":
+                        raise SafetyError(
+                            f"Price drift exceeds tolerance ({_format_decimal(move_pips)} pips / "
+                            f"{move_pct:.4f}% exceeds limit {place_drift['pct']}% = "
+                            f"{_format_decimal(place_drift['pips'])} pips); "
+                            "obtain a fresh prepare and confirmation"
+                        )
+                    raise SafetyError(
+                        f"Price drift exceeds tolerance ({_format_decimal(move_pips)} pips "
+                        f"exceeds limit {place_drift['pips']} pips); "
+                        "obtain a fresh prepare and confirmation"
+                    )
             entry = current if preview["order_type"] == "market" else preview["entry"]
             trailing_distance = preview.get("trailing_stop_distance")
             validate_entry(preview["order_type"], preview["direction"], entry, quote)
@@ -883,7 +1069,6 @@ class Orders:
                 preview["take_profit"],
                 trailing_distance=trailing_distance,
             )
-            order = payload["order"]
             if order["type"] == "MARKET" and preview["stop_loss"] is not None:
                 validate_market_stop(preview["direction"], preview["stop_loss"], quote)
             require_valid_expiry(order, self.clock())
@@ -965,9 +1150,17 @@ def preview_table(preview: dict):
         "direction",
         "order_type",
         "entry",
-        "take_profit",
-        "stop_loss",
     ]
+    if preview.get("price_bound") is not None:
+        keys.append("price_bound")
+    if preview.get("market_price_bound_pct") is not None:
+        keys.append("market_price_bound_pct")
+    keys.extend(
+        [
+            "take_profit",
+            "stop_loss",
+        ]
+    )
     if preview.get("trailing_stop_distance") is not None:
         keys.extend(["trailing_stop_pips", "trailing_stop_distance", "trailing_stop_trigger"])
     keys.extend(
@@ -988,6 +1181,23 @@ def preview_table(preview: dict):
         ]
     )
     rows = [(key, preview.get(key)) for key in keys]
+    dp = preview.get("drift_protection")
+    if dp is not None:
+        if dp["spot_drift_enforced_on_place"]:
+            if dp["place_drift_mode"] == "pct":
+                place_cap = f"{dp['place_drift_limit_pct']}% ({dp['place_drift_limit_pips']} pips)"
+            else:
+                place_cap = f"{dp['place_drift_limit_pips']} pips (legacy)"
+        else:
+            place_cap = "skipped (pending order)"
+        rows.append(("place_drift_cap", place_cap))
+        if dp["approval_drift_mode"] == "pct":
+            approval_cap = (
+                f"{dp['approval_drift_limit_pct']}% ({dp['approval_drift_limit_pips']} pips)"
+            )
+        else:
+            approval_cap = f"{dp['approval_drift_limit_pips']} pips (legacy)"
+        rows.append(("approval_drift_cap", approval_cap))
     effect = preview["position_effect"]
     for key in (
         "hedging_enabled",

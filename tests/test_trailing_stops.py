@@ -104,15 +104,15 @@ async def test_prepare_and_place_trailing_stop_only_long_and_short(
 @pytest.mark.parametrize(
     ("direction", "fixed_dist", "trail_pips", "expected_risk_at_entry", "expected_adverse_risk"),
     [
-        # Buy: entry 1.10000, priceBound 1.10030 (3 pips adverse).
-        # Fixed SL 10 pips (13 pips from bound) vs trailing 20 pips -> fixed is nearer.
-        ("buy", "0.00100", "20", Decimal("1.00000"), Decimal("1.30000")),
-        # Fixed SL 30 pips (33 pips from bound) vs trailing 10 pips -> trailing is nearer.
+        # Buy: entry 1.10000, priceBound 1.10110 (0.10% = 11 pips adverse).
+        # Fixed SL 10 pips (21 pips from bound) vs trailing 30 pips -> fixed is nearer.
+        ("buy", "0.00100", "30", Decimal("1.00000"), Decimal("2.10000")),
+        # Fixed SL 30 pips (41 pips from bound) vs trailing 10 pips -> trailing is nearer.
         ("buy", "0.00300", "10", Decimal("1.00000"), Decimal("1.00000")),
-        # Sell: entry 1.09990, priceBound 1.09960 (3 pips adverse).
-        # Fixed SL 10 pips (13 pips from bound) vs trailing 20 pips -> fixed is nearer.
-        ("sell", "0.00100", "20", Decimal("1.00000"), Decimal("1.30000")),
-        # Fixed SL 30 pips (33 pips from bound) vs trailing 10 pips -> trailing is nearer.
+        # Sell: entry 1.09990, priceBound 1.09881 (0.10% = 10.9 pips adverse).
+        # Fixed SL 10 pips (20.9 pips from bound) vs trailing 30 pips -> fixed is nearer.
+        ("sell", "0.00100", "30", Decimal("1.00000"), Decimal("2.09000")),
+        # Fixed SL 30 pips (40.9 pips from bound) vs trailing 10 pips -> trailing is nearer.
         ("sell", "0.00300", "10", Decimal("1.00000"), Decimal("1.00000")),
     ],
 )

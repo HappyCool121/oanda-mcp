@@ -68,16 +68,29 @@ def test_guardrail_settings_defaults_and_env_parsing(monkeypatch):
     assert defaults.daily_loss_reset_hour == 17
     assert defaults.daily_loss_mode == "realized_plus_unrealized_drawdown"
     assert defaults.daily_loss_include_prospective is False
-    assert defaults.approval_max_drift_pips == Decimal("25")
+    assert defaults.price_drift_tolerance_pct == Decimal("0.25")
+    assert defaults.market_price_bound_pct == Decimal("0.10")
+    assert defaults.approval_max_drift_pct == Decimal("0.30")
+    assert defaults.price_drift_tolerance is None
+    assert defaults.approval_max_drift_pips is None
+    assert defaults.price_drift_mode == "pct"
+    assert defaults.approval_drift_mode == "pct"
+    assert defaults.confirmation_ttl_seconds == 300
 
     # Empty strings act as unset for optional guardrails.
     monkeypatch.setenv("ALLOWED_INSTRUMENTS", "")
     monkeypatch.setenv("MAX_OPEN_POSITIONS", "")
     monkeypatch.setenv("MAX_DAILY_LOSS", "")
+    monkeypatch.setenv("PRICE_DRIFT_TOLERANCE", "")
+    monkeypatch.setenv("APPROVAL_MAX_DRIFT_PIPS", "")
     cleared = Settings.from_env()
     assert cleared.allowed_instruments is None
     assert cleared.max_open_positions is None
     assert cleared.max_daily_loss is None
+    assert cleared.price_drift_tolerance is None
+    assert cleared.approval_max_drift_pips is None
+    assert cleared.price_drift_mode == "pct"
+    assert cleared.approval_drift_mode == "pct"
 
     # Comma-separated, normalized case, deduplicated.
     monkeypatch.setenv("ALLOWED_INSTRUMENTS", "eur_usd, GBP_USD, EUR_USD")
@@ -584,9 +597,9 @@ async def test_max_daily_loss_ignores_lifetime_pl_and_enforces_modes_and_prospec
     finally:
         await service.client.close()
 
-    # Prospective mode: daily loss 49 + modeled_stop_risk 1.3 = 50.3 > 50 -> blocked!
+    # Prospective mode: daily loss 48 + modeled_stop_risk 2.1 = 50.1 > 50 -> blocked!
     broker.account["unrealizedPL"] = "0"
-    _mock_pnl([{"id": "1", "type": "ORDER_FILL", "pl": "-49"}])
+    _mock_pnl([{"id": "1", "type": "ORDER_FILL", "pl": "-48"}])
     service_prospective = _service_with(
         broker,
         max_daily_loss=Decimal("50"),
@@ -596,10 +609,10 @@ async def test_max_daily_loss_ignores_lifetime_pl_and_enforces_modes_and_prospec
         with pytest.raises(SafetyError, match="prospective stop risk"):
             await service_prospective.orders.prepare(OrderIntent(**intent_data))
 
-        # Exact boundary: daily loss 48.7 + modeled_stop_risk 1.3 = 50.0 == 50 -> allowed!
-        _mock_pnl([{"id": "1", "type": "ORDER_FILL", "pl": "-48.7"}])
+        # Exact boundary: daily loss 47.9 + modeled_stop_risk 2.1 = 50.0 == 50 -> allowed!
+        _mock_pnl([{"id": "1", "type": "ORDER_FILL", "pl": "-47.9"}])
         prepared_edge = await service_prospective.orders.prepare(OrderIntent(**intent_data))
-        assert prepared_edge["preview"]["guardrails"]["daily_loss_remaining"] == Decimal("1.3")
+        assert prepared_edge["preview"]["guardrails"]["daily_loss_remaining"] == Decimal("2.1")
 
         # Exact boundary: daily loss == MAX_DAILY_LOSS (50 >= 50) -> blocked!
         _mock_pnl([{"id": "1", "type": "ORDER_FILL", "pl": "-50"}])

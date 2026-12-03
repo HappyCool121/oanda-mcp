@@ -85,12 +85,15 @@ def create_server(settings: Settings | None = None, store_path=None):
             "(1) Prefer relative (distance/risk_reward/trailing_stop) exits on market orders "
             "unless the owner specified fixed prices. "
             "(2) Create an Orca Item containing preview_table plus a fenced JSON block holding "
-            "canonical_intent, reference_price, and default_max_drift_pips "
-            "(from approval_context), and set --status needs-you with Approve and Reject buttons. "
+            "canonical_intent, reference_price, and default_max_drift_pct "
+            "(or default_max_drift_pips in legacy pip mode, from approval_context), and set "
+            "--status needs-you with Approve and Reject buttons. "
             "(3) On Approve: verify the item is not already done/canceled, call "
             "prepare_order(intent=canonical_intent, reference_price=reference_price, "
-            'max_drift_pips=default_max_drift_pips, approval_item_id="orca-item-<id>"), and '
-            "immediately call place_order(confirmation_token=...); if re-prepare fails "
+            'max_drift_pct=default_max_drift_pct, approval_item_id="orca-item-<id>") '
+            "(or max_drift_pips=default_max_drift_pips in legacy pip mode; reference_price is "
+            "optional for fixed-price LIMIT/STOP orders), and immediately call "
+            "place_order(confirmation_token=...); if re-prepare fails "
             "(drift/guardrail/margin), place nothing and re-ask on the item."
         ),
     )
@@ -297,6 +300,7 @@ def create_server(settings: Settings | None = None, store_path=None):
         intent: OrderIntent,
         reference_price: Decimal | None = None,
         max_drift_pips: Decimal | None = None,
+        max_drift_pct: Decimal | None = None,
         approval_item_id: str | None = None,
         strategy: str | None = None,
         bot: str | None = None,
@@ -304,8 +308,9 @@ def create_server(settings: Settings | None = None, store_path=None):
         """Read-only preview; never submits. Show preview and request user approval.
         Tags orders and opened trades with bot (OANDA_BOT_NAME > bot arg > 'unknown') and
         optional strategy in OANDA client extensions. On one-tap Approve, re-prepare with
-        canonical_intent, reference_price, optional max_drift_pips, and approval_item_id
-        before place_order."""
+        canonical_intent, optional reference_price (enforces APPROVAL_MAX_DRIFT_PCT or
+        explicit max_drift_pct / legacy max_drift_pips; optional for fixed-price LIMIT/STOP),
+        and approval_item_id before place_order."""
         return clean(
             await service.orders.prepare(
                 intent,
@@ -314,6 +319,7 @@ def create_server(settings: Settings | None = None, store_path=None):
                 approval_item_id=approval_item_id,
                 strategy=strategy,
                 bot=bot,
+                max_drift_pct=max_drift_pct,
             )
         )
 

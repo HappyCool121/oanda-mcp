@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
-from .config import Settings
+from .config import DEFAULT_CONFIRMATION_TTL_SECONDS, Settings
 from .pnl import format_rfc3339, parse_utc_timestamp
 from .pricing import dec
 from .safety import SafetyError
@@ -458,7 +458,7 @@ class PreparedMutation:
 class MutationTokenStore:
     """Process-local single-use confirmation tokens for owner-approved non-protective mutations."""
 
-    def __init__(self, ttl_seconds: int = 120):
+    def __init__(self, ttl_seconds: int = DEFAULT_CONFIRMATION_TTL_SECONDS):
         self.ttl_seconds = ttl_seconds
         self.tokens: dict[str, PreparedMutation] = {}
 

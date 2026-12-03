@@ -14,7 +14,7 @@ from oanda_mcp.safety import SafetyError
 @pytest.mark.parametrize(
     ("kind", "entry", "expected_entry", "stop", "take", "bound"),
     [
-        ("market", None, None, "1.09900", "1.10300", "1.10030"),
+        ("market", None, None, "1.09900", "1.10300", "1.10110"),
         ("limit", "1.08000", "1.08000", "1.07900", "1.08300", None),
         ("stop", "1.10100", "1.10100", "1.10000", "1.10400", None),
     ],
@@ -70,7 +70,7 @@ async def test_unknown_missing_expired_and_used_tokens(broker, intent_data):
     with pytest.raises(SafetyError, match="Invalid"):
         await broker.service.orders.place("not-a-token")
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    broker.service.orders.clock = lambda: broker.now + timedelta(seconds=121)
+    broker.service.orders.clock = lambda: broker.now + timedelta(seconds=301)
     with pytest.raises(SafetyError, match="Expired"):
         await broker.service.orders.place(result["confirmation_token"])
     assert not broker.posted
@@ -102,7 +102,8 @@ async def test_existing_pending_duplicate(broker, intent_data):
 
 async def test_drift_refusal_consumes_token(broker, intent_data):
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
-    broker.ask = "1.10100"
+    # Default PRICE_DRIFT_TOLERANCE_PCT=0.25% on 1.10000 is 0.00275 (27.5 pips).
+    broker.ask = "1.10300"
     with pytest.raises(SafetyError, match="drift"):
         await broker.service.orders.place(result["confirmation_token"])
     with pytest.raises(SafetyError, match="already used"):
@@ -171,7 +172,7 @@ async def test_risk_reward_stop_and_sell_units(broker, intent_data):
     assert result["preview"]["take_profit"] == Decimal("1.09690")
     assert result["preview"]["risk_reward"] == 3
     assert result["order_request"]["order"]["units"] == "-1000"
-    assert result["order_request"]["order"]["priceBound"] == "1.09960"
+    assert result["order_request"]["order"]["priceBound"] == "1.09881"
 
 
 @pytest.mark.parametrize(

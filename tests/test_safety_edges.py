@@ -26,7 +26,7 @@ async def test_concurrent_same_token_submits_only_once(broker, intent_data):
     assert len(broker.posted) == 1
 
 
-@pytest.mark.parametrize(("seconds", "message"), [(121, "Expired"), (31, "Stale")])
+@pytest.mark.parametrize(("seconds", "message"), [(301, "Expired"), (31, "Stale")])
 async def test_final_preflight_rechecks_token_and_quote_age(broker, intent_data, seconds, message):
     prepared = await broker.service.orders.prepare(OrderIntent(**intent_data))
     orders = broker.service.orders

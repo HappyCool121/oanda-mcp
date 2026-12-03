@@ -60,6 +60,7 @@ async def test_real_stdio_starts_and_lists_all_tools():
                 for field in (
                     "reference_price",
                     "max_drift_pips",
+                    "max_drift_pct",
                     "approval_item_id",
                     "strategy",
                     "bot",
@@ -159,7 +160,7 @@ def test_env_config_secrets_and_defaults(monkeypatch):
     monkeypatch.setenv("INSTRUMENT_ALIASES", '{"E":"EUR_USD"}')
     settings = Settings.from_env()
     assert settings.environment == "practice"
-    assert settings.confirmation_ttl_seconds == 120
+    assert settings.confirmation_ttl_seconds == 300
     assert settings.instrument_aliases == {"E": "EUR_USD"}
     assert "super-secret-test" not in repr(settings)
 

@@ -207,28 +207,28 @@ async def test_total_open_risk_cap_blocks_excess_and_unprotected_trades(broker, 
             "stopLossOrder": {"id": "11", "price": "1.06000"},
         }
     ]
-    # New order: 1000 units, 10 pip SL + 3 pip priceBound = 13 pips -> $1.30 risk.
-    # Cap = $41 -> $40 + $1.30 = $41.30 > $41 -> BLOCKED!
-    service_tight = _make_service(broker, max_total_open_risk=Decimal("41"))
+    # New order: 1000 units, 10 pip SL + 11 pip priceBound (0.10%) = 21 pips -> $2.10 risk.
+    # Cap = $42 -> $40 + $2.10 = $42.10 > $42 -> BLOCKED!
+    service_tight = _make_service(broker, max_total_open_risk=Decimal("42"))
     try:
         with pytest.raises(SafetyError, match="MAX_TOTAL_OPEN_RISK"):
             await service_tight.orders.prepare(OrderIntent(**intent_data))
     finally:
         await service_tight.client.close()
 
-    # Cap = $42 -> $40 + $1.30 = $41.30 <= $42 -> ALLOWED!
-    service_ok = _make_service(broker, max_total_open_risk=Decimal("42"))
+    # Cap = $43 -> $40 + $2.10 = $42.10 <= $43 -> ALLOWED!
+    service_ok = _make_service(broker, max_total_open_risk=Decimal("43"))
     try:
         prepared = await service_ok.orders.prepare(OrderIntent(**intent_data))
         assert Decimal(prepared["preview"]["guardrails"]["total_open_risk"]) == Decimal("40")
         assert Decimal(prepared["preview"]["guardrails"]["projected_total_open_risk"]) == Decimal(
-            "41.30"
+            "42.10"
         )
     finally:
         await service_ok.client.close()
 
-    # PCT NAV cap: 0.41% of 10,000 = $41 -> BLOCKED!
-    service_pct = _make_service(broker, max_total_open_risk_pct_nav=Decimal("0.41"))
+    # PCT NAV cap: 0.42% of 10,000 = $42 -> BLOCKED!
+    service_pct = _make_service(broker, max_total_open_risk_pct_nav=Decimal("0.42"))
     try:
         with pytest.raises(SafetyError, match="MAX_TOTAL_OPEN_RISK"):
             await service_pct.orders.prepare(OrderIntent(**intent_data))

@@ -92,7 +92,12 @@ async def test_canonical_intent_and_approval_context_modes(broker, intent_data):
     ctx = res_rel["approval_context"]
     assert ctx["prepared_at"] == broker.now.isoformat()
     assert ctx["reference_price"] == "1.10000"
-    assert ctx["default_max_drift_pips"] == "25"
+    assert ctx["default_max_drift_mode"] == "pct"
+    assert ctx["default_max_drift_pct"] == "0.30"
+    assert ctx["default_max_drift_pips"] == "33"
+    assert ctx["default_max_drift_price"] == "0.0033"
+    assert ctx["spot_drift_enforced_on_place"] is True
+    assert ctx["confirmation_ttl_seconds"] == 300
     assert ctx["repricing_mode"] == "relative_exits"
 
     # Fixed exits mode.
@@ -143,17 +148,17 @@ async def test_reprepare_drift_check_within_and_exceeding_limits(broker, intent_
         )
     assert len(orders.tokens) == tokens_before
 
-    # Price moves +26 pips (exceeds default 25 pips) -> fails closed, no token issued.
-    broker.bid = "1.10250"
-    broker.ask = "1.10260"
-    with pytest.raises(SafetyError, match=r"drifted 26.*1\.10000.*1\.10260.*limit 25"):
+    # Price moves +34 pips (0.309%, exceeds default 0.30% = 33 pips) -> fails closed, no token.
+    broker.bid = "1.10330"
+    broker.ask = "1.10340"
+    with pytest.raises(SafetyError, match=r"drifted 34.*1\.10000.*1\.10340.*limit 0\.30%"):
         await orders.prepare(
             OrderIntent(**first["canonical_intent"]),
             reference_price=ref,
         )
     assert len(orders.tokens) == tokens_before
 
-    # Works with pip_location=0 (SPX500_USD: 1 point = 1 pip).
+    # Works with pip_location=0 (SPX500_USD: 0.30% of 5975.0 = 17.925 pts; 30 pts move rejected).
     spx_intent = {
         "instrument": "SPX",
         "direction": "buy",
