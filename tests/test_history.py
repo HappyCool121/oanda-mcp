@@ -153,6 +153,198 @@ async def test_mcp_tools_registered_and_read_only(broker):
     for name in ("get_transactions", "get_trade_history"):
         assert tools[name].annotations.readOnlyHint is True
     content = await app.call_tool("get_trade_history", {"instrument": "EUR_USD"})
-    assert json.loads(content[0].text) == {"trades": [], "count": 0}
+    assert json.loads(content[0].text) == {"trades": [], "count": 0, "truncated": False}
     assert not broker.posted
     assert all(call.request.method == "GET" for call in respx.calls)
+
+
+async def test_trade_history_start_end_filtering(client):
+    trades = [
+        {
+            "id": "53",
+            "instrument": "EUR_USD",
+            "initialUnits": "100",
+            "price": "1.10",
+            "averageClosePrice": "1.11",
+            "realizedPL": "1.0",
+            "openTime": "2026-01-03T08:00:00Z",
+            "closeTime": "2026-01-03T12:00:00Z",
+        },
+        {
+            "id": "52",
+            "instrument": "EUR_USD",
+            "initialUnits": "-100",
+            "price": "1.10",
+            "averageClosePrice": "1.09",
+            "realizedPL": "1.0",
+            "openTime": "2026-01-02T08:00:00Z",
+            "closeTime": "2026-01-02T12:00:00Z",
+        },
+        {
+            "id": "51",
+            "instrument": "EUR_USD",
+            "initialUnits": "100",
+            "price": "1.10",
+            "averageClosePrice": "1.09",
+            "realizedPL": "-1.0",
+            "openTime": "2026-01-01T08:00:00Z",
+            "closeTime": "2026-01-01T12:00:00Z",
+        },
+    ]
+    respx.get(BASE + ACCOUNT + "/trades").mock(
+        return_value=httpx.Response(200, json={"trades": trades})
+    )
+
+    both = await history.get_trade_history(
+        client,
+        start="2026-01-01T12:00:00Z",
+        end="2026-01-02T12:00:00Z",
+    )
+    assert [t["trade_id"] for t in both["trades"]] == ["52", "51"]
+    assert both["count"] == 2
+
+    start_only = await history.get_trade_history(client, start="2026-01-02T12:00:00Z")
+    assert [t["trade_id"] for t in start_only["trades"]] == ["53", "52"]
+
+    end_only = await history.get_trade_history(client, end="2026-01-01T12:00:00Z")
+    assert [t["trade_id"] for t in end_only["trades"]] == ["51"]
+
+    limited = await history.get_trade_history(
+        client, count=1, start="2026-01-01T00:00:00Z", end="2026-01-04T00:00:00Z"
+    )
+    assert [t["trade_id"] for t in limited["trades"]] == ["53"]
+
+
+async def test_trade_history_pages_before_id_when_filtering(client):
+    page1 = [
+        {
+            "id": str(1000 - i),
+            "instrument": "EUR_USD",
+            "initialUnits": "10",
+            "price": "1.10",
+            "averageClosePrice": "1.10",
+            "realizedPL": "0",
+            "openTime": "2026-01-05T00:00:00Z",
+            "closeTime": "2026-01-05T12:00:00Z",
+        }
+        for i in range(500)
+    ]
+    page2 = [
+        {
+            "id": "499",
+            "instrument": "EUR_USD",
+            "initialUnits": "10",
+            "price": "1.10",
+            "averageClosePrice": "1.12",
+            "realizedPL": "0.20",
+            "openTime": "2026-01-02T00:00:00Z",
+            "closeTime": "2026-01-02T12:00:00Z",
+        }
+    ]
+    calls = []
+
+    def handler(request):
+        before = request.url.params.get("beforeID")
+        calls.append(before)
+        return httpx.Response(200, json={"trades": page1 if before is None else page2})
+
+    respx.get(BASE + ACCOUNT + "/trades").mock(side_effect=handler)
+    result = await history.get_trade_history(
+        client, start="2026-01-02T00:00:00Z", end="2026-01-03T00:00:00Z"
+    )
+    assert calls == [None, "501"]
+    assert [t["trade_id"] for t in result["trades"]] == ["499"]
+    assert result["truncated"] is False
+
+
+async def test_trade_history_sets_truncated_when_scan_cap_reached(client):
+    page_counter = {"n": 0}
+
+    def handler(request):
+        idx = page_counter["n"]
+        page_counter["n"] += 1
+        base_id = 10000 - idx * 500
+        batch = [
+            {
+                "id": str(base_id - i),
+                "instrument": "EUR_USD",
+                "initialUnits": "10",
+                "price": "1.10",
+                "averageClosePrice": "1.10",
+                "realizedPL": "0",
+                "openTime": "2026-01-10T00:00:00Z",
+                "closeTime": "2026-01-10T12:00:00Z",
+            }
+            for i in range(500)
+        ]
+        return httpx.Response(200, json={"trades": batch})
+
+    respx.get(BASE + ACCOUNT + "/trades").mock(side_effect=handler)
+    result = await history.get_trade_history(
+        client, start="2026-01-01T00:00:00Z", end="2026-01-02T00:00:00Z"
+    )
+    assert page_counter["n"] == history.MAX_TRADE_HISTORY_PAGES
+    assert result["trades"] == []
+    assert result["count"] == 0
+    assert result["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("not-a-date", None),
+        (None, "not-a-date"),
+        ("2026-01-05T00:00:00Z", "2026-01-01T00:00:00Z"),
+    ],
+)
+async def test_trade_history_invalid_time_filters_rejected(client, start, end):
+    with pytest.raises(SafetyError):
+        await history.get_trade_history(client, start=start, end=end)
+
+
+async def test_mcp_trade_history_passes_start_end(broker):
+    respx.get(BASE + ACCOUNT + "/trades").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "trades": [
+                    {
+                        "id": "1",
+                        "instrument": "EUR_USD",
+                        "initialUnits": "100",
+                        "price": "1.10",
+                        "averageClosePrice": "1.11",
+                        "realizedPL": "1.0",
+                        "openTime": "2026-01-02T00:00:00Z",
+                        "closeTime": "2026-01-02T06:00:00Z",
+                    },
+                    {
+                        "id": "2",
+                        "instrument": "EUR_USD",
+                        "initialUnits": "100",
+                        "price": "1.10",
+                        "averageClosePrice": "1.11",
+                        "realizedPL": "1.0",
+                        "openTime": "2026-01-01T00:00:00Z",
+                        "closeTime": "2026-01-01T06:00:00Z",
+                    },
+                ]
+            },
+        )
+    )
+    app = create_server(broker.service.client.settings)
+    try:
+        content = await app.call_tool(
+            "get_trade_history",
+            {
+                "instrument": "EU",
+                "start": "2026-01-02T00:00:00Z",
+                "end": "2026-01-02T23:59:59Z",
+            },
+        )
+        data = json.loads(content[0].text)
+        assert data["count"] == 1
+        assert data["trades"][0]["trade_id"] == "1"
+    finally:
+        async with app.settings.lifespan(app):
+            pass

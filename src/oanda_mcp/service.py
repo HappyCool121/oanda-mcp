@@ -1,13 +1,27 @@
 """Read tools and explicit order/position maintenance actions."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from .client import BrokerError, OANDAClient, transaction_id
 from .instruments import Instruments
 from .models import Absolute, CandleQuery, OrderIntent, UnitsSize
-from .orders import Orders, pending_time_in_force, require_valid_expiry
+from .orders import (
+    Orders,
+    extract_open_instruments,
+    extract_pending_entry_instruments,
+    pending_time_in_force,
+    require_valid_expiry,
+)
 from .outcomes import close_result, execution_result, protective_result, result_details, transaction
+from .pnl import (
+    compute_daily_loss,
+    default_summary_window,
+    fetch_period_pnl,
+    format_rfc3339,
+    parse_utc_timestamp,
+    trading_day_start,
+)
 from .pricing import candles, dec, price, require_fresh, round_price
 from .safety import SafetyError, broker_id, mutation_allowed
 from .sizing import conversion, floor_units
@@ -134,6 +148,127 @@ class TradingService:
                 for item in rows
                 if name is None or item["instrument"] == name
             ]
+        }
+
+    async def get_daily_summary(
+        self,
+        start: str | datetime | None = None,
+        end: str | datetime | None = None,
+    ):
+        settings = self.client.settings
+        now = self.orders.clock()
+        if start is None and end is None:
+            start_utc, end_utc, window_kind = default_summary_window(
+                now, settings.daily_loss_reset_tz, settings.daily_loss_reset_hour
+            )
+        elif start is None:
+            raise SafetyError("end requires start")
+        else:
+            start_utc = parse_utc_timestamp(start, "start")
+            end_utc = parse_utc_timestamp(end, "end") if end is not None else now.astimezone(UTC)
+            if start_utc >= end_utc:
+                raise SafetyError("start must be before end")
+            window_kind = "custom"
+
+        raw_account = (await self.client.get("/summary"))["account"]
+        account_fields = {
+            "currency": "currency",
+            "balance": "balance",
+            "nav": "NAV",
+            "unrealized_pl": "unrealizedPL",
+            "realized_pl": "pl",
+            "margin_used": "marginUsed",
+            "margin_available": "marginAvailable",
+            "open_trade_count": "openTradeCount",
+            "open_position_count": "openPositionCount",
+            "pending_order_count": "pendingOrderCount",
+        }
+        sanitized_account = {name: raw_account.get(key) for name, key in account_fields.items()}
+        open_positions = (await self.get_positions())["positions"]
+        pending_orders = (await self.get_orders())["orders"]
+        pnl = await fetch_period_pnl(self.client, start_utc, end_utc, fail_on_truncation=False)
+
+        current_day_start = trading_day_start(
+            now, settings.daily_loss_reset_tz, settings.daily_loss_reset_hour
+        )
+        raw_unrealized = raw_account.get("unrealizedPL")
+        unrealized_pl = dec(raw_unrealized) if raw_unrealized is not None else Decimal("0")
+        daily_loss_truncated = False
+        if window_kind == "current_session":
+            daily_loss_used = compute_daily_loss(
+                pnl["net_realized_pl"], unrealized_pl, settings.daily_loss_mode
+            )
+            daily_loss_truncated = pnl["truncated"]
+        elif settings.max_daily_loss is not None:
+            live_pnl = await fetch_period_pnl(
+                self.client, current_day_start, now, fail_on_truncation=False
+            )
+            daily_loss_used = compute_daily_loss(
+                live_pnl["net_realized_pl"], unrealized_pl, settings.daily_loss_mode
+            )
+            daily_loss_truncated = live_pnl["truncated"]
+        else:
+            daily_loss_used = None
+
+        daily_loss_remaining = (
+            max(Decimal("0"), settings.max_daily_loss - daily_loss_used)
+            if settings.max_daily_loss is not None and daily_loss_used is not None
+            else None
+        )
+        open_instruments = extract_open_instruments(open_positions)
+        pending_entry_instruments = extract_pending_entry_instruments(pending_orders)
+        guardrails = {
+            "allowed_instruments": (
+                list(settings.allowed_instruments)
+                if settings.allowed_instruments is not None
+                else None
+            ),
+            "max_open_positions": settings.max_open_positions,
+            "max_open_positions_include_pending": settings.max_open_positions_include_pending,
+            "open_positions_count": len(open_instruments),
+            "pending_entry_instruments_count": len(pending_entry_instruments),
+            "max_risk_per_trade": str(settings.max_risk_per_trade),
+            "max_units": str(settings.max_units),
+            "max_exposure": str(settings.max_exposure),
+            "max_daily_loss": (
+                str(settings.max_daily_loss) if settings.max_daily_loss is not None else None
+            ),
+            "daily_loss_mode": settings.daily_loss_mode,
+            "daily_loss_include_prospective": settings.daily_loss_include_prospective,
+            "daily_loss_used": str(daily_loss_used) if daily_loss_used is not None else None,
+            "daily_loss_remaining": (
+                str(daily_loss_remaining) if daily_loss_remaining is not None else None
+            ),
+            "daily_loss_window_start": format_rfc3339(current_day_start),
+        }
+        realized = {
+            "trading_pl": str(pnl["trading_pl"]),
+            "financing": str(pnl["financing"]),
+            "commission": str(pnl["commission"]),
+            "guaranteed_execution_fee": str(pnl["guaranteed_execution_fee"]),
+            "dividend_adjustment": str(pnl["dividend_adjustment"]),
+            "net_realized_pl": str(pnl["net_realized_pl"]),
+            "fill_count": pnl["fill_count"],
+            "opening_fills": pnl["opening_fills"],
+            "closing_fills": pnl["closing_fills"],
+            "winning_closes": pnl["winning_closes"],
+            "losing_closes": pnl["losing_closes"],
+        }
+        return {
+            "window": {
+                "start": format_rfc3339(start_utc),
+                "end": format_rfc3339(end_utc),
+                "tz": settings.daily_loss_reset_tz,
+                "reset_hour": settings.daily_loss_reset_hour,
+                "kind": window_kind,
+            },
+            "account": sanitized_account,
+            "realized": realized,
+            "fills": pnl["fills"],
+            "open_positions": open_positions,
+            "pending_orders": pending_orders,
+            "guardrails": guardrails,
+            "truncated": bool(pnl["truncated"] or daily_loss_truncated),
         }
 
     async def modify_order(
