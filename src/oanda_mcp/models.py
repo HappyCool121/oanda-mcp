@@ -145,6 +145,22 @@ class CandleQuery(Model):
         return self
 
 
+def _optional_positive_decimal(value) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        parsed = Decimal(str(value))
+    except (ArithmeticError, ValueError):
+        return None
+    if not parsed.is_finite() or parsed <= 0:
+        return None
+    return parsed
+
+
 class InstrumentSpec(Model):
     name: str
     display_name: str
@@ -168,6 +184,10 @@ class InstrumentSpec(Model):
             trade_units_precision=raw["tradeUnitsPrecision"],
             minimum_trade_size=raw["minimumTradeSize"],
             maximum_order_units=raw["maximumOrderUnits"],
-            minimum_trailing_stop_distance=raw.get("minimumTrailingStopDistance"),
-            maximum_trailing_stop_distance=raw.get("maximumTrailingStopDistance"),
+            minimum_trailing_stop_distance=_optional_positive_decimal(
+                raw.get("minimumTrailingStopDistance")
+            ),
+            maximum_trailing_stop_distance=_optional_positive_decimal(
+                raw.get("maximumTrailingStopDistance")
+            ),
         )

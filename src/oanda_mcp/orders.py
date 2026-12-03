@@ -45,9 +45,13 @@ def resolve_trailing_distance(distance_pips: Decimal, spec) -> Decimal:
         raise SafetyError("Trailing stop distance_pips must be a positive finite number") from None
     if pips <= 0:
         raise SafetyError("Trailing stop distance_pips must be positive")
-    if spec.minimum_trailing_stop_distance is None or spec.maximum_trailing_stop_distance is None:
+    if (
+        spec.minimum_trailing_stop_distance is None
+        or spec.maximum_trailing_stop_distance is None
+        or spec.minimum_trailing_stop_distance > spec.maximum_trailing_stop_distance
+    ):
         raise SafetyError(
-            f"Instrument {spec.name} trailing stop distance bounds unavailable; "
+            f"Instrument {spec.name} trailing stop distance bounds unavailable or invalid; "
             "refusing unsafe trailing stop"
         )
     pip_size = Decimal(1).scaleb(spec.pip_location)

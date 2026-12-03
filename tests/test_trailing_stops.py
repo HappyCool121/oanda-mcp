@@ -439,3 +439,58 @@ async def test_fastmcp_prepare_and_modify_position_with_trailing_stop(broker):
     finally:
         async with app.settings.lifespan(app):
             pass
+
+
+@pytest.mark.parametrize(
+    ("bad_min", "bad_max"),
+    [
+        ("0", "1.00000"),
+        ("", "1.00000"),
+        ("-0.00050", "1.00000"),
+        ("not-a-number", "1.00000"),
+        ("NaN", "1.00000"),
+        ("0.00050", "0"),
+        ("2.00000", "0.50000"),  # inverted min > max
+    ],
+)
+async def test_catalog_normalizes_invalid_trailing_bounds_without_crashing(
+    broker, bad_min, bad_max
+):
+    """P2-2: Missing/zero/negative/unparseable/inverted trailing bounds on one exotic
+    instrument must not break Instruments.all() globally, while trailing stops on that
+    instrument still fail closed."""
+    broker.instruments = [
+        spec("EUR_USD"),
+        spec(
+            "USB10Y_USD",
+            minimumTrailingStopDistance=bad_min,
+            maximumTrailingStopDistance=bad_max,
+        ),
+    ]
+    catalog = await broker.service.get_instruments()
+    names = [item["name"] for item in catalog["instruments"]]
+    assert names == ["EUR_USD", "USB10Y_USD"]
+
+    # Normal trailing stop on EUR_USD still works cleanly.
+    ok = await broker.service.orders.prepare(
+        OrderIntent(
+            instrument="EUR_USD",
+            direction="buy",
+            order_type="market",
+            trailing_stop={"distance_pips": "10"},
+            size={"kind": "units", "units": "1000"},
+        )
+    )
+    assert ok["preview"]["trailing_stop_distance"] == Decimal("0.00100")
+
+    # Trailing stop on exotic instrument with bad/inverted bounds still fails closed!
+    with pytest.raises(SafetyError, match="trailing stop distance bounds unavailable or invalid"):
+        await broker.service.orders.prepare(
+            OrderIntent(
+                instrument="USB10Y_USD",
+                direction="buy",
+                order_type="market",
+                trailing_stop={"distance_pips": "10"},
+                size={"kind": "units", "units": "1000"},
+            )
+        )
