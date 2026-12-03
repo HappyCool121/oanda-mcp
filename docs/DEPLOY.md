@@ -1,15 +1,16 @@
-# Deploying oanda-listener
+# Deploying OANDA MCP & `oanda-listener` (v2)
 
-How to install the MCP server and the real-time listener from a pinned commit, run the listener under launchd, and monitor it.
+How to install the MCP server and the real-time listener from a pinned commit, upgrade safely from v1 to v2 (with SQLite backup, schema migration, and rollback), configure shared guardrails across Orca bots, and operate `skip-gap` and monitoring.
 
-## Go-live steps
+## Fresh go-live steps
 
 ```sh
-# 0. Pick the commit to pin (full sha), from this worktree.
+# 0. Pick the commit to pin (full 40-char sha), from a clean checkout/worktree.
 cd /path/to/oanda-mcp
-SHA=$(git rev-parse HEAD)
+SHA=$(git rev-parse origin/main)
 
-# 1. Install that commit into ~/.local/share/oanda-mcp (release venv + launchers).
+# 1. Dry-run, then install that commit into ~/.local/share/oanda-mcp (release venv + launchers).
+OANDA_MCP_INSTALL_DRY_RUN=1 sh deploy/install.sh "$SHA"
 sh deploy/install.sh "$SHA"
 
 # 2. Optional dry check in a terminal: Ctrl-C after a few heartbeats. Then check status.
@@ -22,54 +23,170 @@ mkdir -p ~/Library/LaunchAgents ~/Library/Logs/oanda-listener
 sed "s#__HOME__#$HOME#g" deploy/launchd/com.orca.oanda-listener.plist.template \
   > ~/Library/LaunchAgents/com.orca.oanda-listener.plist
 plutil -lint ~/Library/LaunchAgents/com.orca.oanda-listener.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.orca.oanda-listener.plist
-launchctl print gui/$(id -u)/com.orca.oanda-listener | grep -E 'state|pid'
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.orca.oanda-listener.plist
+launchctl print "gui/$(id -u)/com.orca.oanda-listener" | grep -E 'state|pid'
 tail -f ~/Library/Logs/oanda-listener/listener.err.log
 
-# 4. Point the MCP config at the same database so subscribe/alert/status tools see the
-#    listener. Either use ~/.local/share/oanda-mcp/bin/launch-mcp (trading DISABLED by
-#    default; export OANDA_TRADING_DISABLED=0 there only if you want writes), or add
-#    this line to your existing ~/.config/oanda-mcp/launch-* scripts and point their
-#    exec at ~/.local/share/oanda-mcp/current/venv/bin/oanda-mcp:
-#      export OANDA_LISTENER_DB="$HOME/.local/share/oanda-mcp/listener.sqlite3"
-#    (The default path is the same, so this is belt-and-braces.)
+# 4. Point MCP clients / Orca bot launchers at ~/.local/share/oanda-mcp/bin/launch-mcp
+#    (trading DISABLED by default; callers that intentionally allow practice writes export
+#    OANDA_TRADING_DISABLED=0 before exec'ing launch-mcp). It automatically sets
+#    OANDA_LISTENER_DB="$HOME/.local/share/oanda-mcp/listener.sqlite3", pins
+#    OANDA_ENV=practice, unsets OANDA_ALLOW_LIVE, and sources optional
+#    ~/.config/oanda-mcp/guardrails.env.
 
-# 5. Staleness schedule (you create it). Precheck exits 0 only when attention is needed:
+# 5. Staleness schedule (Orca automation). Precheck exits 0 only when attention is needed
+#    (exits 1 when ok or already reported):
 #    --precheck "$HOME/.local/share/oanda-mcp/bin/check-stale"   every 15 minutes.
-
-# Upgrade: install a new sha, then restart the agent:
-launchctl kickstart -k gui/$(id -u)/com.orca.oanda-listener
-# Rollback: sh deploy/install.sh <previous sha>, then the same kickstart.
-# Stop:
-launchctl bootout gui/$(id -u)/com.orca.oanda-listener
 ```
 
-The first start binds the database to the practice account, records the current OANDA transaction ID and replays no history. It seeds the default subscription from `OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT` (only the listener's startup seeds; status checks never do). The live MCP keeps running from `oanda-v1-review-fixes` until step 4 switches it. The new tools exist only in the stable install.
+The first start creates the SQLite database at schema version 2, binds it to the practice account, records the current OANDA transaction ID, and replays no history. It seeds the default subscription from `OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT` (only the listener's startup seeds; status checks and MCP tools never do).
+
+## Upgrading v1 → v2 (backup, migration & rollback runbook)
+
+Schema v2 adds `outbox.priority`, `outbox.kind`, the `outbox_recipient_priority` index, and `alerts.delayed`. Read-only tools (`status`, `check-stale`, and MCP tools) **refuse** to open a schema v1 database until migration runs. Listener startup (`oanda-listener run`) and `oanda-listener migrate` both migrate schema v1 → v2 atomically in a single `BEGIN IMMEDIATE` transaction (idempotent).
+
+### Upgrade steps
+
+```sh
+# 1. Record the currently installed commit for rollback.
+OLD_SHA=$(cat ~/.local/share/oanda-mcp/INSTALLED_COMMIT)
+NEW_SHA=$(git rev-parse origin/main)
+
+# 2. Take an online-safe SQLite backup BEFORE installing or restarting.
+#    (Safe even while the v1 listener is running in WAL mode.)
+STAMP=$(date +%Y%m%d%H%M%S)
+sqlite3 ~/.local/share/oanda-mcp/listener.sqlite3 \
+  ".backup $HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak"
+chmod 600 "$HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak"
+
+# 3. Validate and atomically install the new pinned commit.
+OANDA_MCP_INSTALL_DRY_RUN=1 sh deploy/install.sh "$NEW_SHA"
+sh deploy/install.sh "$NEW_SHA"
+
+# 4. Restart the LaunchAgent (migrates schema v1 -> v2 atomically on startup).
+#    Alternatively run `oanda-listener migrate` explicitly while stopped.
+launchctl kickstart -k "gui/$(id -u)/com.orca.oanda-listener"
+sleep 4
+
+# 5. Verify release SHA, service state, schema v2, health, and launchers.
+cat ~/.local/share/oanda-mcp/INSTALLED_COMMIT
+launchctl print "gui/$(id -u)/com.orca.oanda-listener" | grep -E 'state|pid|last exit'
+sqlite3 ~/.local/share/oanda-mcp/listener.sqlite3 \
+  "SELECT value FROM meta WHERE key='schema_version'"    # expect: 2
+~/.local/share/oanda-mcp/current/venv/bin/oanda-listener status
+~/.local/share/oanda-mcp/bin/check-stale || true         # expect: "ok (...)" with exit 1
+~/.local/share/oanda-mcp/bin/skip-gap --help
+```
+
+> **Note on running Orca bot sessions:** already-open MCP stdio processes keep running the release venv they were spawned with until their session reloads or restarts. Check `ps -ef | grep '[o]anda-mcp'` to see if any open bot sessions are still on an older release path under `~/.local/share/oanda-mcp/releases/<old-sha>`.
+
+### Rollback steps
+
+- **Between two v2 releases (both use schema 2):**
+  ```sh
+  sh deploy/install.sh "$PREV_V2_SHA"
+  launchctl kickstart -k "gui/$(id -u)/com.orca.oanda-listener"
+  ```
+- **From v2 back to a v1 release (v1 requires schema 1):**
+  ```sh
+  # Stop the listener first so no writer holds the DB or WAL files.
+  launchctl bootout "gui/$(id -u)/com.orca.oanda-listener"
+
+  # Restore the pre-upgrade v1 backup and clear any v2 WAL/SHM sidecars.
+  rm -f ~/.local/share/oanda-mcp/listener.sqlite3-wal \
+        ~/.local/share/oanda-mcp/listener.sqlite3-shm
+  cp -p "$HOME/.local/share/oanda-mcp/listener.sqlite3.v1.$STAMP.bak" \
+        ~/.local/share/oanda-mcp/listener.sqlite3
+  chmod 600 ~/.local/share/oanda-mcp/listener.sqlite3
+
+  # Re-pin the previous v1 commit and start the LaunchAgent again.
+  sh deploy/install.sh "$OLD_SHA"
+  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.orca.oanda-listener.plist
+  ```
+
+## Shared guardrails (`~/.config/oanda-mcp/guardrails.env`)
+
+`~/.local/share/oanda-mcp/bin/launch-mcp` automatically sources `~/.config/oanda-mcp/guardrails.env` if it exists (or `OANDA_CONFIG_FILE` if set, failing closed if that path is missing or unreadable). Because all Orca bot launchers delegate to `launch-mcp`, one `guardrails.env` enforces consistent caps across every bot without editing individual bot configs.
+
+Leave `guardrails.env` absent to keep optional guardrails unrestricted, or create it with `chmod 600`:
+
+```sh
+umask 077
+cat > ~/.config/oanda-mcp/guardrails.env <<'EOF'
+# Optional shared guardrails for all Orca bots (practice-only).
+# Unset or empty values remain unrestricted.
+
+# Canonical OANDA instruments allowlist (comma-separated or JSON array)
+ALLOWED_INSTRUMENTS=EUR_USD,GBP_USD,USD_JPY,XAU_USD
+
+# Cap distinct open instruments (and pending entry orders when INCLUDE_PENDING=1)
+MAX_OPEN_POSITIONS=3
+MAX_OPEN_POSITIONS_INCLUDE_PENDING=1
+
+# Daily loss limit in account currency (from OANDA session transactions, never lifetime pl)
+MAX_DAILY_LOSS=200
+DAILY_LOSS_RESET_TZ=America/New_York
+DAILY_LOSS_RESET_HOUR=17
+DAILY_LOSS_MODE=realized_plus_unrealized_drawdown
+DAILY_LOSS_INCLUDE_PROSPECTIVE=0
+
+# Per-trade & one-tap approval limits
+MAX_RISK_PER_TRADE=100
+APPROVAL_MAX_DRIFT_PIPS=25
+EOF
+chmod 600 ~/.config/oanda-mcp/guardrails.env
+```
+
+Security invariants enforced by `launch-mcp`:
+
+- `practice.env` is sourced first, then `guardrails.env`.
+- `OANDA_ENV=practice` and `unset OANDA_ALLOW_LIVE` are always applied **after** sourcing `guardrails.env`.
+- **Monotonic kill switch:** setting `OANDA_TRADING_DISABLED=1` inside `guardrails.env` immediately disables writes for all bots (on their next restart), whereas setting `OANDA_TRADING_DISABLED=0` inside `guardrails.env` can **never** enable writes for a read-only launcher that called `launch-mcp` without `OANDA_TRADING_DISABLED=0`.
+- Restart open MCP / bot sessions after modifying `guardrails.env` (settings are loaded at process startup).
+
+## Operating `skip-gap` (`~/.local/share/oanda-mcp/bin/skip-gap`)
+
+If OANDA stops serving a transaction ID (neither `/transactions/idrange` nor `GET /transactions/{id}` returns it), `oanda-listener` opens a gap, alerts every subscriber once, holds the checkpoint, and keeps retrying. It **never** skips a gap automatically.
+
+After confirming the missing IDs, use the installed wrapper `~/.local/share/oanda-mcp/bin/skip-gap` (which loads practice credentials from `~/.config/oanda-mcp/practice.env`, enforces read-only `OANDA_TRADING_DISABLED=1` + `OANDA_ENV=practice`, and targets the shared `listener.sqlite3`):
+
+```sh
+# 1. Inspect the open gap first.
+~/.local/share/oanda-mcp/current/venv/bin/oanda-listener status
+
+# 2. Dry-run verification against OANDA (modifies nothing).
+~/.local/share/oanda-mcp/bin/skip-gap --from 1050 --to 1055 --dry-run
+
+# 3. Authorize the verified skip (irreversible; those IDs will never be forwarded).
+~/.local/share/oanda-mcp/bin/skip-gap --from 1050 --to 1055
+```
+
+Behavior and safety rails:
+
+- **Single-ID offline fast path:** `oanda-listener skip-gap --from N --to N` matches an already-open single-ID gap without hitting OANDA (pass `--verify` to force two-stage OANDA verification on a single ID as well).
+- **Verified multi-ID ranges (`--to > --from`) or `--verify`:** checks `to <= OANDA lastTransactionID`, scans `/transactions/idrange` in chunks of 500, and then verifies **every single ID** with `GET /transactions/{id}` expecting HTTP 404/416. Fails closed if any transaction exists or any lookup errors.
+- **`--max-range <N>`:** defaults to `100` IDs per command (hard ceiling `1000`).
+- The listener applies the authorized skip on its next replay pass (re-verifying before advancing and closing the gap).
 
 ## Design notes
 
-- **No legacy state.** A database is created once, with schema version 1 and the environment plus hashed account binding, in one write transaction. Other versions are refused. Readers (`status`, `check-stale`) never create one. The MCP tools are practice-only and open it with their own binding.
-- **One owner.** A processor task alone touches the grouper and the checkpoint, and processes transaction IDs strictly in order. A reader task reads the stream, runs the heartbeat watchdog, records OANDA's heartbeat time and stages rows in a bounded queue. Staging overflow reconnects and resumes from the durable checkpoint.
+- **Schema v2 & atomic migration.** New databases are created at schema version 2 with their environment and hashed account binding in one write transaction. Existing schema 1 databases migrate atomically to v2 via `oanda-listener migrate` or on listener startup. Unknown schema versions and mismatched account bindings are refused. Readers (`status`, `check-stale`) never create or migrate a database.
+- **One owner.** A processor task alone touches the grouper and checkpoint, processing transaction IDs strictly in order. A reader task reads the stream, runs the 15s heartbeat watchdog, records OANDA's heartbeat time, and stages rows in a bounded queue (2,000 rows). Staging overflow reconnects and resumes from the durable checkpoint.
 - **Checkpoint.** `last_transaction_id` moves only in the SQLite transaction that records everything at or below it. A group stays in the grouper, holding the checkpoint below it, until its commit succeeds.
-- **Replay.** Bounded `idrange` pages run up to a watermark fixed for the pass, and ready groups are flushed between pages. Any ID that neither `idrange` nor `GET /transactions/{id}` returns opens a gap. The listener holds it, reports it to every subscriber, and retries every 60s. Only `oanda-listener skip-gap` moves past it. A failing page leaves only its subrange pending.
-- **Admission and backpressure.** Subscriptions can't outnumber the persisted capacity, and at most 50 price alerts can be active, so one event always fits. With the outbox full, processing pauses and the checkpoint stops. Alerts are stored over the limit, bounded by the alert cap.
-- **Read-only.** The listener's REST client refuses every non-GET request. A lone cancelled order is described with read-only `GET /orders/{id}` and `GET /trades/{id}` calls.
-- **Crashes.** If a long-running task crashes, `run_listener` exits non-zero so launchd restarts it.
+- **Replay & gaps.** Bounded `idrange` pages (500 IDs) run up to a watermark fixed for the pass, flushing ready groups between pages. HTTP 416 halves the page down to a single ID before per-ID lookup. Any confirmed missing ID opens a held gap, alerts every subscriber at Priority 0, and retries every 60s until recovered or explicitly skipped via `skip-gap`.
+- **Priority outbox, critical reserve & bounded alert queue.** Outbox rows carry Priority 0 (`margin_call`, `margin_closeout`, gap incidents), Priority 1 (normal fills/cancels), or Priority 2 (`price_alert`). Higher priorities preempt lower tiers per recipient. Priority 0 events reserve extra headroom above `OANDA_LISTENER_MAX_OUTBOX` so normal backpressure never blocks margin emergencies. Price alerts have their own independent cap (`OANDA_LISTENER_MAX_ALERT_OUTBOX`, default `200`, oldest evicted on overflow) and optional TTL (`OANDA_LISTENER_ALERT_OUTBOX_TTL_HOURS`), so alerts never starve transactions.
+- **Margin-call isolation.** `MARGIN_CALL_ENTER`/`EXTEND`/`EXIT` never fold with fills/cancels (even sharing a `batchID`), flush immediately (`0s` window), pass instrument filters as account-wide events, and never include balances, account IDs, or credentials.
+- **M1 price-alert sleep backfill.** Before expiring alerts or opening `/pricing/stream` (and on in-stream time jumps > 60s), `PriceAlertWatcher` backfills M1 `price=BA` candles in 4,000-minute chunks (`count=5000`, no `to` on the live-edge tail) up to `OANDA_LISTENER_ALERT_BACKFILL_MAX_HOURS` (default `168`h). `list_price_alerts` and `listener_status` are strictly read-only so they never race with backfill.
+- **Read-only.** The listener's REST client refuses every non-GET request.
+- **Crashes.** If a long-running task crashes, `run_listener` exits non-zero so launchd's `KeepAlive` restarts a clean process.
 
-## Open risks and uncertainties
+## Operational notes and limitations
 
-1. **Handoff semantics.** `--type handoff` means "the bot takes over". Each event starts a bot turn (and costs tokens), and Orca may record the event as a handed-off task or item. The body says no reply is needed, but how anda behaves on these turns is its own concern. If a lighter type that still wakes the bot appears later, `OANDA_LISTENER_MESSAGE_TYPE` switches it, but today only `handoff` and `question` are accepted.
-2. **`--from oanda-listener` is a free label** that Orca accepts today. A future Orca release could require a registered sender. If it does, deliveries queue up (nothing is lost) and `listener_status` shows them, but no event arrives until this is fixed.
-3. **Delivery is at-least-once, so the same event may start more than one bot turn.** If the CLI delivers but times out (30s), crashes, or prints an unreadable receipt, the message is retried. These outcomes are counted as `ambiguous` in `listener_status`. Every body starts with `event-id: <id>`, so a bot can recognise a repeat. That is acceptable here because receiving bots only inform and never trade on an event. Anything that acts on events needs its own deduplication first. The Orca CLI code suggests `--retry-request <uuid>` with a client-chosen UUID would make resends replay instead of repeat, but its documented contract is "the UUID Orca reported for the original request", so I did not rely on it, and I sent no test message this round.
-4. **Price alerts don't backfill.** A price that crossed and came back while the Mac slept or the listener was down won't fire. The pricing snapshot on reconnect only catches a level that is still crossed.
-5. **Sleep timing.** macOS's monotonic clock pauses during sleep. After wake, the dead socket is noticed within about 15s of awake time, then backfill marks the missed events delayed. That behavior is designed in but untested on real hardware.
-6. **Fill subject units.** The subject shows the absolute number of units closed. The signed units are in the body. OANDA's sign conventions in `tradesClosed` vs `units` weren't checked against a real take-profit close; there was no fill during the 30-second practice window.
-7. **sinceid page size.** Paging stops once a page reaches the reported `lastTransactionID` or comes back empty. I didn't confirm OANDA's per-call cap for `sinceid` in the docs. The loop works with either a capped or uncapped endpoint.
-8. **The 2-second fold.** Events fold when they share an OANDA `batchID` (unless both name disjoint trades) or a trade ID within 2s of broker time. A cancel whose order wasn't seen being created in this process groups by `batchID` only. That covers the take-profit + `LINKED_TRADE_CLOSED` case, because OANDA puts both in one batch.
-9. **The MCP subscribe, alert and status tools need `OANDA_LISTENER_DB`** to match the listener's. The default paths already match. A custom path must be set in both places.
-10. **Expired alerts are closed silently.** No message is sent.
-11. **A truly missing transaction ID needs an operator.** If OANDA never serves an ID, the gap stays open, and every event after it waits until someone checks and runs `oanda-listener skip-gap`. `check-stale` raises it at once. This is deliberate: unattended skipping was judged unsafe. Gaps are single IDs, so several consecutive missing IDs need one skip each.
-12. **Backpressure needs the queue to drain.** While the outbox is full, no transaction events are processed (alerts still are). If Orca stays down for days, replay must reach back that far. A range OANDA refuses (416) opens a held gap, never a silent skip.
-13. **Reconnect keeps in-memory state.** Ordinary reconnects keep pending groups and buffered rows, and replay re-runs from the in-memory position. Only a staging overflow resets to the durable checkpoint. Resetting on every reconnect dropped groups still inside their 2-second window whenever a stream closed quickly.
-14. **Installer test exports.** The installer tests call `git rev-parse HEAD`, so they fail when the suite runs from a non-git export of a commit. In the repository they pass.
-
+1. **Handoff semantics.** `--type handoff` starts a bot turn per delivered event (and costs tokens). The message body tells the bot no reply is needed. `OANDA_LISTENER_MESSAGE_TYPE` accepts `handoff` or `question`.
+2. **`--from oanda-listener` sender label.** Orca accepts this free label today. If a future Orca release requires a registered sender, messages stay durably queued and `check-stale` raises `backlog`.
+3. **At-least-once delivery.** Timeouts (30s), crashes, or unreadable receipts are retried and counted as `ambiguous`. Every body starts with `event-id: <id>` so bots can deduplicate repeats. Receiving bots should only inform on listener events and never auto-trade from them.
+4. **M1 backfill lookback cap.** Price alerts backfill up to `OANDA_LISTENER_ALERT_BACKFILL_MAX_HOURS` (default 7 days) using M1 `bid.h`/`ask.l` candles. Extremely brief intraminute spikes are captured by M1 high/low, while downtime longer than the cap is clamped to the cap window.
+5. **Backpressure.** When the transaction outbox hits `OANDA_LISTENER_MAX_OUTBOX`, normal Priority 1 transactions pause (checkpoint holds for later OANDA replay) while Priority 0 margin emergencies continue using the critical reserve and Priority 2 price alerts use their independent cap.
+6. **Shared DB path.** MCP subscribe/alert/status tools and `oanda-listener` must share `OANDA_LISTENER_DB` (default `~/.local/share/oanda-mcp/listener.sqlite3` matches automatically).
+7. **Expired alerts close silently.** No notification is sent when an alert expires without crossing.
+8. **Installer tests require Git.** `tests/test_deploy.py` calls `git rev-parse HEAD`, so run the test suite from a Git checkout/worktree rather than an exported archive.

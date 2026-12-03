@@ -634,3 +634,80 @@ async def test_overnight_10h_and_near_boundary_live_tail_use_count_5000_without_
     await rest2.close()
     store.close()
     store2.close()
+
+
+async def test_list_price_alerts_is_read_only_and_does_not_defeat_sleep_backfill(tmp_path):
+    """Cross-PR regression: MCP list_price_alerts must never call store.expire_alerts(), so a
+    read-only status/alert listing right after Mac wake cannot expire alerts before
+    PriceAlertWatcher completes its M1 candle backfill."""
+    from oanda_mcp.server import create_server
+
+    db_path = tmp_path / "list_race.sqlite3"
+    created = datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)
+    last_hb = datetime(2026, 1, 1, 10, 5, 0, tzinfo=UTC)
+    expires = datetime(2026, 1, 1, 11, 0, 0, tzinfo=UTC)
+    wake = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)  # past expires_at!
+
+    store = store_at(db_path)
+    store.seed_default_subscription("anda", "c1")
+    alert = store.add_alert("EUR_USD", "above", "1.1000", note="pre-wake crossing")
+    store.db.execute(
+        "UPDATE alerts SET created_at = ?, expires_at = ?, expires_ms = ? WHERE id = ?",
+        (iso(created), iso(expires), to_ms(expires), alert["id"]),
+    )
+    store.set_meta("pricing_last_seen", json.dumps({"EUR_USD": iso(last_hb)}))
+
+    # Bot calls list_price_alerts BEFORE PriceAlertWatcher runs M1 backfill: must NOT expire it!
+    app = create_server(SETTINGS, store_path=db_path)
+    try:
+        listed = json.loads(
+            (await app.call_tool("list_price_alerts", {"status": "active"}))[0].text
+        )
+        assert [a["id"] for a in listed["alerts"]] == [alert["id"]]
+        assert store.get_alert(alert["id"])["status"] == "active"
+    finally:
+        async with app.settings.lifespan(app):
+            pass
+
+    # Now PriceAlertWatcher runs M1 backfill and catches the 10:30 crossing before 11:00 expiry!
+    rest = ReadOnlyClient(SETTINGS)
+    http = FakeStreamHTTP([])
+
+    async def noop_sleep(_):
+        await asyncio.sleep(0)
+
+    watcher = PriceAlertWatcher(
+        ListenerConfig(db_path=db_path),
+        store,
+        rest,
+        http,
+        sleep=noop_sleep,
+        now=lambda: wake,
+    )
+    respx.get(BASE + "/v3/instruments/EUR_USD/candles").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candles": [
+                    m1_candle(
+                        "2026-01-01T10:30:00Z",
+                        bid_h="1.1010",
+                        bid_l="1.0990",
+                        ask_h="1.1012",
+                        ask_l="1.0992",
+                    )
+                ]
+            },
+        )
+    )
+    await watcher.reconcile()
+    assert watcher.stream_task is not None
+    await asyncio.wait_for(watcher.stream_task, 2)
+
+    row = store.get_alert(alert["id"])
+    assert row["status"] == "triggered"
+    assert row["delayed"] == 1
+    assert row["trigger_time"] == "2026-01-01T10:30:00Z"
+    await watcher.stop_stream()
+    await rest.close()
+    store.close()

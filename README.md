@@ -1,4 +1,4 @@
-# OANDA execution MCP (v1)
+# OANDA execution MCP (v2)
 
 **PRACTICE ACCOUNTS ONLY. Not production-audited. Trading can lose more than a planned stop risk; gaps, slippage, financing and conversion changes are not guaranteed away. No live account was used to build or test this server.**
 
@@ -25,7 +25,16 @@ The executable `.venv/bin/oanda-mcp` is equivalent. Stdout is reserved for MCP J
 
 ## Connect a client
 
-Use an absolute path to this checkout's virtualenv. Export credentials to the process launching the client or configure them in the client's private environment. GUI apps may omit shell exports. Keep the local `.env` private and ignored by Git. Keep credential values out of tracked config, tool arguments and chat.
+Use an absolute path to this checkout's virtualenv (or the stable launcher `~/.local/share/oanda-mcp/bin/launch-mcp`; see `docs/DEPLOY.md`). Export credentials to the process launching the client or configure them in the client's private environment. GUI apps may omit shell exports. Keep the local `.env` private and ignored by Git. Keep credential values out of tracked config, tool arguments and chat.
+
+### Shared guardrails config (`~/.config/oanda-mcp/guardrails.env`)
+
+When using the stable launcher `~/.local/share/oanda-mcp/bin/launch-mcp` (which Orca bot launchers delegate to), an optional `~/.config/oanda-mcp/guardrails.env` file (`chmod 600`) is sourced automatically after `~/.config/oanda-mcp/practice.env` so one guardrail policy applies across all Orca bots:
+
+- Override the file path with `OANDA_CONFIG_FILE` (fails closed if set to a missing or unreadable path).
+- **Practice-only pinning always wins:** `launch-mcp` enforces `unset OANDA_ALLOW_LIVE` and `export OANDA_ENV=practice` after sourcing `guardrails.env`.
+- **Monotonic kill switch:** `guardrails.env` may tighten `OANDA_TRADING_DISABLED` from `0` to `1`, but can never enable writes (`1` → `0`) for a read-only caller.
+- Restart running MCP / bot sessions after editing `guardrails.env`. See `docs/DEPLOY.md` for a full example.
 
 ### Claude Desktop (`claude_desktop_config.json`)
 
@@ -76,7 +85,9 @@ pi mcp list
 
 Use `/reload` and `/mcp` to reconnect/inspect. The client must **show the preview, ask the human, and only then invoke `place_order`**. Require client-level approval for *all* destructive tools, including amend/cancel/close. A token binds a payload; it cannot prove a human approved it. Do not give an autonomous strategy blanket tool approval.
 
-## Trading tools
+## MCP tools (22 total)
+
+### Trading and account tools (13)
 
 | Tool | Arguments / behavior |
 | --- | --- |
@@ -86,70 +97,87 @@ Use `/reload` and `/mcp` to reconnect/inspect. The client must **show the previe
 | `get_account` | Balance, NAV, realized/unrealized P&L, margin, trade/position/order counts, currency. |
 | `get_orders` | Pending orders, optional instrument, normalized side/prices/bounds/exits/IDs. |
 | `get_positions` | Open positions, optional instrument, long/short units, average prices, P&L, trade IDs. |
-| `prepare_order` | `intent` described below; read-only preview JSON and Markdown table, exact `order_request`, token, expiry. **Never POSTs.** |
-| `place_order` | Required `confirmation_token`; revalidates and submits the unchanged prepared payload once. Returns broker status and real IDs. |
-| `modify_order` | `order_id`, optional `entry_price`, `take_profit`, `stop_loss`, timezone-aware `expires_at`; at least one. Pending entry LIMIT/STOP with safety revalidation. Returns the original and replacement IDs and the broker outcome. |
+| `get_daily_summary` | Optional ISO `start` and `end`. Session P&L breakdown (trading P&L, financing, commission, guaranteed execution fees, dividend adjustments, net realized P&L), normalized fills, sanitized account snapshot (no account ID), open positions, pending orders, guardrail headroom, and `truncated` flag. Defaults to the current FX session, or the just-completed 24h FX session when called within 3 hours of rollover (stepping back over weekend rollovers to Friday). Read-only. |
+| `prepare_order` | Required `intent` (described below), plus optional one-tap approval arguments `reference_price`, `max_drift_pips`, `approval_item_id`. Returns read-only `preview` (including `modeled_risk_pct_nav` and `guardrails`), `preview_table`, exact `order_request`, `canonical_intent`, `approval_context`, single-use `confirmation_token`, `expires_at`, and `confirmation_required`. **Never POSTs.** |
+| `place_order` | Required `confirmation_token`; revalidates price, account, exposure, duplicates, approval dedup, and all guardrails, then submits the unchanged prepared payload once. Returns broker status and real IDs. |
+| `modify_order` | `order_id`, optional `entry_price`, `take_profit`, `stop_loss`, timezone-aware `expires_at`; at least one. Pending entry LIMIT/STOP with full safety and guardrail revalidation. Returns original and replacement IDs and broker outcome. |
 | `cancel_order` | Exactly one `order_id` **or** `all_orders=true`. An optional instrument filters the explicit all case. |
 | `modify_position` | Instrument, absolute `stop_loss` and/or `take_profit`, optional long/short `side`. Validates all selected trades then PUTs `/trades/{id}/orders`; profitable trailing protective price updates are allowed. |
 | `close_position` | Instrument, `side` long/short/both, string `units` ALL, explicit number, or `50%`. Both sides requires ALL. Fractions floor to instrument units precision. Reports each requested side's outcome. |
 
 Numbers are returned as decimal strings to avoid binary floating-point surprises. Errors are MCP tool errors; never interpret an error or an unknown transport outcome as a fill.
 
-## History, events and alerts tools
+### History, events and alerts tools (9)
 
 | Tool | Arguments / behavior |
 | --- | --- |
 | `get_transactions` | Exactly one of `since_id` **or** `start` (+ optional `end`); optional `types` (OANDA transaction types, e.g. `ORDER_FILL`); `limit` 1-1000 (default 100). Pages `sinceid` / `idrange`. Returns `next_since_id` (the last returned row: pass it as the next `since_id` to continue without skipping) and `broker_last_transaction_id` (OANDA's high-water mark, **not** a cursor). Balance, account and user ID fields are removed. Read-only. |
-| `get_trade_history` | Closed trades, newest first: units, open/close price, realized P&L, financing, times, closing transaction IDs. Optional `instrument`, `count` 1-500. Read-only. |
-| `subscribe_events` | `bot`, optional `chat_id` (from `orca bot chats`), optional `event_kinds`, optional `instruments`. Adds a routing rule for the listener. |
+| `get_trade_history` | Closed trades, newest first: units, open/close price, realized P&L, financing, times, closing transaction IDs. Optional `instrument`, `count` 1-500, and ISO `start`/`end` filtering by `closeTime` (scans up to 10 pages of 500 closed trades and sets `truncated=true` if older pages remain). Read-only. |
+| `subscribe_events` | `bot`, optional `chat_id` (from `orca bot chats`), optional `event_kinds`, optional `instruments`. Adds a routing rule for the listener. Note: `margin_call` covers `MARGIN_CALL_ENTER`/`EXTEND`/`EXIT`; `margin_closeout` covers forced liquidation fills (`MARKET_ORDER_MARGIN_CLOSEOUT`). |
 | `list_event_subscriptions` | All subscriptions, optionally for one `bot`. |
 | `unsubscribe_events` | `subscription_id`. |
 | `set_price_alert` | `instrument`, `direction` above/below, `price`, optional `note`, `expires_at`, `bot` (+ `chat_id`). Returns the current bid/ask and whether the condition is already met. |
-| `list_price_alerts` | `status` active (default), triggered, cancelled, expired or all. |
+| `list_price_alerts` | `status` active (default), triggered, cancelled, expired or all. Strictly read-only (alert expiry is owned by `oanda-listener` after M1 sleep backfill). |
 | `cancel_price_alert` | `alert_id`; only active alerts can be cancelled. |
-| `listener_status` | Listener connection state, last OANDA heartbeat and transaction ID, queued messages, active alerts, and `needs_attention`. |
+| `listener_status` | Strictly read-only listener health: connection state, last OANDA heartbeat and transaction ID, queued tx/alert message counts, alert outbox capacity and drop counts, pricing backfill error, last skipped range, active alerts, and `needs_attention`. |
 
 The subscription, alert and status tools only touch the local listener database (`OANDA_LISTENER_DB`, default `~/.local/share/oanda-mcp/listener.sqlite3`). They never call an OANDA write endpoint.
 
-## Real-time events: `oanda-listener`
+## One-tap approvals (Orca bots)
+
+`prepare_order` supports one-tap human approvals via Orca Items without blindly re-using stale quotes or letting a delayed tap place a trade after a large market move:
+
+- **`expires_in_seconds`** on pending `OrderIntent`s (mutually exclusive with `expires_at`): stored in `canonical_intent` so re-preparing on a delayed Approve tap computes a fresh GTD expiry instead of failing with an expired timestamp.
+- **`canonical_intent` & `approval_context`**: `prepare_order` returns a JSON-serializable `canonical_intent` (with aliases resolved to canonical OANDA names and relative exits preserved) and `approval_context` (`prepared_at`, `reference_price`, `default_max_drift_pips`, `repricing_mode`: `relative_exits`, `fixed_exits`, or `mixed`).
+- **`reference_price` & `max_drift_pips`**: when re-preparing on Approve, pass the original `reference_price` and optional `max_drift_pips` (defaults to `APPROVAL_MAX_DRIFT_PIPS`, default `25` pips). If the current executable quote moved further than the drift limit, `prepare_order` fails closed and issues no token.
+- **`approval_item_id`**: pass `"orca-item-<id>"` when re-preparing for execution. Once a submission attempt is sent (including ambiguous timeouts or cancelled POSTs), the same `approval_item_id` is blocked from duplicate submission within the server process; pre-POST safety failures and definite 4xx rejections do not burn the ID.
+
+See `docs/BOT_WORKFLOW.md` for the complete universal Orca bot workflow and Tue–Sat 06:30 SGT daily summary automation recipe.
+
+## Real-time events: `oanda-listener` (v2)
 
 `oanda-listener run` is a long-running, **read-only**, **practice-only** process. It refuses to start unless `OANDA_ENV=practice` and both credentials are set. Its REST client refuses any non-GET request.
 
-- **Stream:** it holds `https://stream-fxpractice.oanda.com/v3/accounts/{id}/transactions/stream` open. A reader task enforces the watchdog independently of replay: with no `HEARTBEAT` for 15 seconds it reconnects, with exponential backoff (1s, 2s, 4s … 60s), reset by the next heartbeat. Heartbeat freshness uses OANDA's heartbeat `time`, not the local clock.
-- **No gaps or repeats:** one processor task owns ordering and processes transaction IDs strictly in sequence. Replay reads bounded `/transactions/idrange` pages (500 IDs) below a watermark fixed at the start of each pass, and commits as it goes. Stream rows wait in bounded staging (2,000 rows). If staging overflows, the listener reconnects and resumes from the durable checkpoint. An ID that neither `idrange` nor a per-ID lookup (`GET /transactions/{id}`) returns opens a **gap**. The checkpoint holds before it, every subscriber gets one incident message whatever its filters, `listener_status` and `check-stale` raise it, and the listener keeps retrying. **It never skips a gap on its own.** Only an operator can, after checking: `oanda-listener skip-gap --from <id> --to <id>`. On an HTTP 416 the page is halved, down to a single ID, which is then read with a per-ID lookup, so a refused range never turns existing transactions into a gap. A gap covers only the one ID a per-ID lookup confirmed missing, and the suggested `skip-gap` command names only that ID. A gap that reopens is never announced twice. An operator skip is honoured after a restart. Every await inside a transaction's processing happens before any state changes, and a processor that is cancelled or fails resets to the durable checkpoint. The checkpoint moves only in the SQLite transaction that records everything at or below it. Transaction IDs already sent are skipped, also across restarts. Replayed or late events (over 60s old) are marked **delayed**. On the very first run the listener starts from the current transaction ID.
-- **Forwarded:** `ORDER_FILL` (with the reason: take-profit, stop-loss, trailing stop, market, limit, stop entry, margin closeout …), `ORDER_CANCEL` (with OANDA's reason), and `MARGIN_CALL_ENTER` / `_EXTEND` / `_EXIT`. Everything else is dropped: heartbeats, `DAILY_FINANCING`, client configuration, order creation and so on.
-- **Grouping:** events in the same OANDA batch, or for the same trade, that arrive within 2 seconds become one message. A take-profit fill and its stop-loss cancelled with `LINKED_TRADE_CLOSED` arrive as one message.
-- **Message:** a readable subject, e.g. `EUR/USD take-profit filled: 1 unit closed at 1.09009, +0.0040 SGD`, prefixed `[delayed]` when backfilled. The body lists instrument, units, price, reason, realized P&L, trade and transaction IDs, event time and live/delayed. Balances, account IDs and credentials are never included.
-- **Delivery (at-least-once):** each message is written to an on-disk queue, then sent with the local Orca CLI. Every body starts with a fixed machine-readable line, `event-id: <id>` (`oanda-tx-<first transaction id>`, `oanda-alert-<id>`, `oanda-gap-<id>`). Only exit 0 **with** a type-checked JSON receipt (`ok: true`, `result.messageId` a non-empty string) counts as delivered. A timeout, crash or unreadable receipt is retried and counted as *ambiguous*. **The same event may start more than one bot turn.** That is acceptable here because receiving bots only inform and never trade on an event. They can drop a repeat by its `event-id`. Orca's `--retry-request` is documented only for re-issuing a request Orca already reported an ID for, so it is not used. Each recipient's oldest due message is tried first, so a failing recipient never delays others. Retries back off from the failure time, from 5s doubling to 5 min, and never drop a message:
-  `orca orchestration send --from oanda-listener --to bot:<name> [--chat <id>] --type handoff --subject … --body-file … --json`.
-  The CLI path is `ORCA_CLI_COMMAND`, falling back to `orca`. If the CLI fails (for example, Orca is not running), the message stays queued and is retried with backoff (5s doubling to 5 min), in order per recipient, and never dropped.
-- **Routing:** a list of subscriptions (bot, optional chat, optional event kinds, optional instruments). Only the listener's own startup seeds the default subscription (from `OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT`, default bot `anda` in chat `01b34d60-1ebe-4729-ad44-daea7f136783`), once per database; status checks, the precheck and the MCP tools never seed. If you remove it, it is not re-added. Margin calls are account-wide, so they pass instrument filters.
-- **Capacity and backpressure:** the outbox holds at most `OANDA_LISTENER_MAX_OUTBOX` messages (default 5000), persisted by the running listener so status shows the real value. Fan-out is checked at admission:
-  - a subscription that would outnumber the capacity is refused
-  - a listener whose cap is below the subscription count refuses to start
-  - at most 50 price alerts can be active
+- **Stream:** holds `https://stream-fxpractice.oanda.com/v3/accounts/{id}/transactions/stream` open. A reader task enforces the watchdog independently of replay: with no `HEARTBEAT` for 15 seconds it reconnects, with exponential backoff (1s, 2s, 4s … 60s), reset by the next heartbeat. Heartbeat freshness uses OANDA's heartbeat `time`, not the local clock.
+- **No gaps or repeats:** one processor task owns ordering and processes transaction IDs strictly in sequence. Replay reads bounded `/transactions/idrange` pages (500 IDs) below a watermark fixed at the start of each pass, and commits as it goes. Stream rows wait in bounded staging (2,000 rows). If staging overflows, the listener reconnects and resumes from the durable checkpoint. An ID that neither `idrange` nor a per-ID lookup (`GET /transactions/{id}`) returns opens a **gap**. The checkpoint holds before it, every subscriber gets one Priority 0 incident message whatever its filters, `listener_status` and `check-stale` raise it, and the listener keeps retrying. **It never skips a gap on its own.**
+- **Verified range `skip-gap`:** only an operator can skip an open gap:
+  - A single-ID skip matching an already-open single-ID gap (`oanda-listener skip-gap --from N --to N`) works offline unless `--verify` is passed.
+  - Multi-ID ranges (`--to > --from`) or `--verify` require practice credentials and run **two-stage read-only verification** against OANDA (`/summary`, `/transactions/idrange` in 500-ID chunks, and per-ID `GET /transactions/{id}`), failing closed if any transaction exists or any lookup errors.
+  - Supports `--dry-run` (verify without writing) and `--max-range` (default `100`, hard ceiling `1000`). Use the stable wrapper `~/.local/share/oanda-mcp/bin/skip-gap`.
+- **Forwarded events & margin-call routing:** forwards `ORDER_FILL` (with reason: take-profit, stop-loss, trailing stop, market, limit, stop entry, margin closeout …), `ORDER_CANCEL` (with OANDA's reason), and `MARGIN_CALL_ENTER` / `MARGIN_CALL_EXTEND` / `MARGIN_CALL_EXIT`. Everything else is dropped (`HEARTBEAT`, `DAILY_FINANCING`, order creates, etc.).
+  - **Margin-call hardening:** `MARGIN_CALL_*` events never fold with any other event (even in the same `batchID`), flush immediately (`0s` window instead of `2s`), carry Priority 0 with critical outbox reserve headroom, pass instrument filters as account-wide events, and render enriched status/action text (including `#extensionNumber` on `MARGIN_CALL_EXTEND`). `margin_closeout` fills (`MARKET_ORDER_MARGIN_CLOSEOUT`) also receive Priority 0 and critical outbox reserve.
+- **Grouping:** non-margin-call events in the same OANDA batch (unless naming disjoint trades), or for the same trade within 2 seconds of broker time, fold into one message (e.g., take-profit fill + stop-loss `LINKED_TRADE_CLOSED`).
+- **Delivery (at-least-once, priority-ordered):** each message is written to an on-disk SQLite outbox with a priority tier, then sent via the local Orca CLI (`ORCA_CLI_COMMAND`, falling back to `orca`). Every body begins with `event-id: <id>` (`oanda-tx-<first tx id>`, `oanda-alert-<id>`, `oanda-gap-<id>`). Only exit 0 **with** a type-checked JSON receipt (`ok: true`, non-empty `result.messageId`) counts as delivered. Retries back off from 5s doubling to 5 min per recipient.
+  - **Three priority tiers:** `Priority 0` (critical: `margin_call`, `margin_closeout`, `listener` gap incidents) → `Priority 1` (high: normal fills and cancels) → `Priority 2` (normal: `price_alert`). Delivery preserves chronological order within each tier per recipient while letting higher-priority emergencies preempt backlogged lower tiers even if a lower tier is in retry backoff.
+- **Routing:** subscriptions specify `(bot, optional chat_id, optional event_kinds, optional instruments)`. Only the listener's own startup seeds the default subscription (`OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT`, default `anda` in `01b34d60-1ebe-4729-ad44-daea7f136783`), once per database; `status`, `check-stale`, and MCP tools never seed.
+- **Capacity, backpressure, and bounded alert outbox:**
+  - Transaction outbox cap: `OANDA_LISTENER_MAX_OUTBOX` (default `5000`, minimum `10`), persisted on startup. Subscriptions cannot outnumber this cap. When full, normal transaction processing pauses and the checkpoint holds so OANDA replays them later. Priority 0 emergencies reserve extra critical headroom above `max_outbox` so fills or alerts never block margin calls or closeouts.
+  - Independent price-alert outbox cap: `OANDA_LISTENER_MAX_ALERT_OUTBOX` (default `200`, minimum `10`, with at most 50 active price alerts). Queued price alerts never starve transaction processing. On overflow, the oldest queued `price_alert` rows are evicted and counted in `dropped_alert_messages` / `last_alert_drop_at`. Optional `OANDA_LISTENER_ALERT_OUTBOX_TTL_HOURS` prunes aged queued alerts and records the same drop metrics.
+- **Schema v2 & atomic migration:** new databases initialize at schema version `2` with environment + hashed account binding in one write transaction. Existing schema `1` databases migrate atomically in a single `BEGIN IMMEDIATE` transaction via `oanda-listener migrate` (idempotent) or automatically on listener startup (`oanda-listener run`). Read-only tools (`status`, `check-stale`, MCP tools) never mutate or migrate a v1 database. A lock file beside the canonicalized database path allows one listener per database.
 
-  So one event or alert always fits. When the queue is full, the listener stops processing transactions and the checkpoint stops, so OANDA replays them later. A triggered alert is stored even over the limit, because a quote cannot be replayed; the alert cap bounds that overflow. The dedupe table only keeps IDs above the checkpoint.
-- **One database, one account:** a database is created once, with schema version 1 and its OANDA environment plus a hashed account binding, in one write transaction. There are no migrations: any other schema version is refused with a clear error, and so is a different account or environment. Readers (`status`, `check-stale`) never create a database. The MCP tools are practice-only and open the database with the server's own binding. A lock file beside the canonicalized database path allows one listener per database.
+Event kinds for filters: `fill`, `take_profit`, `stop_loss`, `trailing_stop`, `market`, `limit`, `stop_entry`, `market_if_touched`, `margin_closeout`, `fill_other`, `cancel`, `margin_call`, `price_alert`, `listener`.
 
-Event kinds for filters: `fill`, `take_profit`, `stop_loss`, `trailing_stop`, `market`, `limit`, `stop_entry`, `market_if_touched`, `margin_closeout`, `fill_other`, `cancel`, `margin_call`, `price_alert`, `listener` (listener problems such as an unreplayable range).
+### Price alerts and M1 sleep backfill
 
-### Price alerts
+The listener streams `/v3/accounts/{id}/pricing/stream` only for instruments with an active alert, reconciling within about 2 seconds when alerts change. **Trigger rule:** `above` fires when **bid** ≥ price; `below` fires when **ask** ≤ price. Each alert fires once (`active → triggered`) and never after its `expires_at`.
 
-The listener streams `/v3/accounts/{id}/pricing/stream` only for instruments with an active alert, and changes that subscription within about 2 seconds of an alert being added, cancelled, triggered or expired. **Trigger rule:** `above` fires when the **bid** is at or above the price; `below` fires when the **ask** is at or below the price. That is the side you could actually trade at, so spread alone never fires an alert. Each alert fires once: an atomic `active → triggered` update records the bid, ask and time, and refuses an alert whose `expires_at` has passed. Expiry is compared in integer epoch milliseconds, using the processing time taken after the SQLite write lock is held. Expired alerts become `expired` without a message. Notes may not contain control characters and appear only in the message body. Alerts are practice-only and must match the listener's account. An alert with a `bot` goes only to that bot (and chat). Otherwise it goes to subscriptions that accept `price_alert`. Price moves while the listener is down are not replayed.
+- **M1 sleep / disconnect backfill:** on startup, reconnect, or an in-stream OANDA timestamp jump > 60s (such as macOS sleep/wake), `PriceAlertWatcher` fetches M1 bid/ask (`price=BA`) candles in 4,000-minute slices (using `count=5000` without `to` on the live-edge tail) capped by `OANDA_LISTENER_ALERT_BACKFILL_MAX_HOURS` (default `168` hours / 7 days). Backfill runs **before** `expire_alerts()` and **before** opening `/pricing/stream`, evaluates `bid.h` (`above`) and `ask.l` (`below`) chronologically (including forming M1 candles), respects `created_at` and `expires_at`, and marks caught-up alerts `[delayed]` with `delayed=1` and the M1 trigger candle timestamp. If backfill fails for an instrument, its `pricing_last_seen` watermark is not advanced, its alerts are protected from expiry, and `pricing_backfill_error` is raised until retry succeeds.
+- Alerts are practice-only and match the listener's account binding. An alert with a `bot` routes only to that bot (and optional `chat_id`); otherwise it routes to subscriptions accepting `price_alert`. Expired alerts transition silently to `expired`.
 
 ### Health
 
-`oanda-listener status` prints the same JSON as the `listener_status` tool. `oanda-listener check-stale` is meant to be an Orca schedule's `--precheck`. It **exits 0 only when a condition needs attention for the first time in its outage**. Each condition has its own once-per-outage key, claimed atomically, and a condition that clears re-arms. The conditions are:
+`oanda-listener status` prints the same JSON as `listener_status`. `oanda-listener check-stale` is an Orca schedule `--precheck`: it **exits 0 only when a condition needs attention for the first time in its outage** (and exits 1 when `ok` or already reported). Each condition claims its own once-per-outage key atomically and re-arms once cleared:
 
-- no OANDA heartbeat for over 2 minutes while OANDA's FX session is open (Sunday 17:05 to Friday 16:59 New York time, excluding the daily 16:59 to 17:05 break)
-- an open transaction gap
-- price alerts active while the market is open, but no pricing heartbeat for over `OANDA_LISTENER_ATTENTION_MINUTES`
-- the cursor stuck behind OANDA's last transaction ID for over `OANDA_LISTENER_ATTENTION_MINUTES` (default 10)
-- an undelivered outbox message older than that
-- replay failing for longer than that
+- no OANDA heartbeat for > 2 minutes while OANDA's FX session is open (Sun 17:05 – Fri 16:59 New York time, excluding daily 16:59 – 17:05 break)
+- an open transaction gap (`gap`)
+- cursor stuck behind OANDA's `lastTransactionID` for over `OANDA_LISTENER_ATTENTION_MINUTES` (default 10) (`lag`)
+- an undelivered outbox message older than that (`backlog`)
+- active price alerts while FX market is open, with no pricing heartbeat for over `OANDA_LISTENER_ATTENTION_MINUTES` (`pricing`)
+- M1 candle backfill failing (`pricing_backfill`)
+- transaction replay failing for over `OANDA_LISTENER_ATTENTION_MINUTES` (`replay`)
+- queued price alert messages dropped within the last 24h or while the alert outbox is saturated (`alert_drops`)
 
-The precheck fails closed. A missing, corrupt, unreadable or locked database is reported, with exit 0, once per distinct error; the marker file is `<db>.precheck-error`. `oanda-listener skip-gap --from A --to B` records an operator's decision to skip an open gap. A must be the gap's start and B must fall inside it. The listener applies the skip on its next replay pass, and those transactions are never forwarded.
+The precheck fails closed on a missing, corrupt, unreadable, unmigrated, or locked database (reporting exit 0 once per distinct error via `<db>.precheck-error`).
 
 ### Listener environment
 
@@ -159,20 +187,25 @@ The precheck fails closed. A missing, corrupt, unreadable or locked database is 
 | `ORCA_CLI_COMMAND` | `orca` | Absolute Orca CLI path. Under launchd use `/Applications/Orca.app/Contents/Resources/bin/orca`. |
 | `OANDA_LISTENER_SENDER` | `oanda-listener` | `--from` label. Required outside an Orca terminal. |
 | `OANDA_LISTENER_MESSAGE_TYPE` | `handoff` | `handoff` or `question`. `status` never wakes a bot. |
-| `OANDA_LISTENER_MAX_OUTBOX` | 5000 | Queue limit before backpressure (minimum 10). Must be at least the number of subscriptions. |
-| `OANDA_LISTENER_ATTENTION_MINUTES` | 10 | How long lag, backlog or replay failure may last before `check-stale` reports it. |
+| `OANDA_LISTENER_MAX_OUTBOX` | `5000` | Transaction queue limit before backpressure (minimum 10). Must be ≥ subscription count. |
+| `OANDA_LISTENER_MAX_ALERT_OUTBOX` | `200` | Independent price-alert queue cap (minimum 10). Oldest queued alerts evict on overflow. |
+| `OANDA_LISTENER_ALERT_OUTBOX_TTL_HOURS` | empty (disabled) | Optional positive hours TTL for queued price alerts before eviction. |
+| `OANDA_LISTENER_ALERT_BACKFILL_MAX_HOURS` | `168` | Maximum M1 candle lookback in hours (7 days) for alert sleep/disconnect backfill. |
+| `OANDA_LISTENER_ATTENTION_MINUTES` | `10` | How long lag, backlog, pricing silence, or replay failure may last before `check-stale` reports it. |
 | `OANDA_EVENTS_DEFAULT_BOT` / `OANDA_EVENTS_DEFAULT_CHAT` | `anda` / anda's chat | Seed for the default subscription (first run only). |
 
 ### Stable install
 
-`deploy/install.sh <full-sha>` resolves the physical destination (symlinks followed) and installs only into `~/.local/share/oanda-mcp` or a directory inside it. It refuses a symlinked install tree or symlinked write targets, and `OANDA_MCP_INSTALL_DRY_RUN=1` validates without writing. It keeps uv/pip caches, config and any Python uv downloads inside it, and installs one pinned commit into `~/.local/share/oanda-mcp/releases/<sha>` with its own venv. It switches `current`, and copies `launch-listener`, `launch-mcp` and `check-stale` into `~/.local/share/oanda-mcp/bin/`. `deploy/launchd/com.orca.oanda-listener.plist.template` is the LaunchAgent. See `docs/DEPLOY.md` for the go-live steps.
+`deploy/install.sh <full-sha>` resolves the physical destination (symlinks followed) and installs only into `~/.local/share/oanda-mcp` or a directory inside it. It refuses a symlinked install tree or symlinked write targets, and `OANDA_MCP_INSTALL_DRY_RUN=1` validates without writing. It keeps uv/pip caches, config, and downloaded Pythons inside it, installs one pinned commit into `~/.local/share/oanda-mcp/releases/<sha>` with its own venv, copies `launch-listener`, `launch-mcp`, `check-stale`, and `skip-gap` into `~/.local/share/oanda-mcp/bin/`, and atomically switches `current` and `INSTALLED_COMMIT`. See `docs/DEPLOY.md` for install, v1→v2 upgrade, backup/rollback, and `guardrails.env` steps.
 
-### Intent language
+## Intent language
 
 `direction`: buy/sell. `order_type`: market/limit/stop (default market). A mandatory `stop_loss` makes risk measurable; `take_profit` is optional. Market entry is executable ask/bid; omit `entry`. Pending orders require:
 
 - `entry: {"kind":"absolute","price":"1.08000"}`, or
 - `{ "kind": "previous_candle_low" | "previous_candle_high" | "last_completed_close" | "yesterday_high" | "yesterday_low", "granularity": "M15", "offset_pct": "0" }`.
+
+Pending orders accept optional `expires_at` (timezone-aware ISO timestamp) **or** `expires_in_seconds` (positive integer seconds, resolved to a fresh GTD timestamp on each `prepare_order` call; omitted uses `DEFAULT_ORDER_EXPIRY`).
 
 Granularities: M1, M2, M4, M5, M10, M15, M30, H1, H2, H3, H4, H6, H8, H12, D, W, M. References use only completed bars in the chosen timeframe. Yesterday means **last completed OANDA daily trading session**, including weekend/holiday behavior, not the UTC calendar date; OANDA's default daily session alignment applies. `offset_pct` multiplies the reference by `(1 + pct/100)`. Reference provenance includes candle timestamp. Prices round half-up to display precision.
 
@@ -184,7 +217,7 @@ Size:
 - `{"kind":"risk","risk_amount":"100","currency":"USD"}`; amount omitted uses `DEFAULT_RISK_PER_TRADE`. Currency, if supplied, must equal account currency.
 - `{"kind":"percent_nav","percent":"1"}` risks 1% of current NAV to the stop, **not** 1% notional exposure.
 
-Risk sizing divides the budget by modeled stop loss per unit and rounds down to instrument trade-units precision. The per-unit model uses `abs(adverse_entry - stop) * homeConversions.accountLoss`. The adverse entry is the fixed bound for markets and bounded STOP replacements, or the designated entry price for other pending orders. The preview reports both reference-entry risk and modeled adverse-entry risk. Notional uses the higher of the reference entry and bound, converted with `positionValue`. Margin uses the instrument rate as a floor and accepts a valid account override above it. A market stop must also be beyond the exit-side quote. Limit buys require entry ≤ ask and limit sells require entry ≥ bid. STOP buys require entry ≥ ask and STOP sells require entry ≤ bid.
+Risk sizing divides the budget by modeled stop loss per unit and rounds down to instrument trade-units precision. The per-unit model uses `abs(adverse_entry - stop) * homeConversions.accountLoss`. The adverse entry is the fixed bound for markets and bounded STOP replacements, or the designated entry price for other pending orders. The preview reports both reference-entry risk, modeled adverse-entry risk, and `modeled_risk_pct_nav`. Notional uses the higher of the reference entry and bound, converted with `positionValue`. Margin uses the instrument rate as a floor and accepts a valid account override above it. A market stop must also be beyond the exit-side quote. Limit buys require entry ≤ ask and limit sells require entry ≥ bid. STOP buys require entry ≥ ask and STOP sells require entry ≤ bid.
 
 ### Practice tool calls
 
@@ -220,7 +253,8 @@ For an intentional practice order, enable practice writes with `OANDA_TRADING_DI
     "entry": {"kind": "previous_candle_low", "granularity": "M15"},
     "take_profit": {"kind": "distance", "value": "20"},
     "stop_loss": {"kind": "distance", "value": "10"},
-    "size": {"kind": "units", "units": "1"}
+    "size": {"kind": "units", "units": "1"},
+    "expires_in_seconds": 3600
   }
 }
 ```
@@ -249,9 +283,9 @@ A stop was not specified: **ask the user for the stop before preparing**. Suppos
 }
 ```
 
-At an illustrative last completed daily high of 1.10000: SL 1.10200, TP 1.09400, quantity 50,000 units, risk $100, R:R 3, subject to margin/exposure limits. This sell limit needs entry ≥ current bid. Confirm the returned actual preview with the user, then submit its token. Do not silently convert a USD risk budget on a non-USD account; ask for an account-currency amount.
+At an illustrative last completed daily high of 1.10000: SL 1.10200, TP 1.09400, quantity 50,000 units, risk $100, R:R 3, subject to margin/exposure/guardrail limits. This sell limit needs entry ≥ current bid. Confirm the returned actual preview with the user, then submit its token. Do not silently convert a USD risk budget on a non-USD account; ask for an account-currency amount.
 
-## Environment
+## Environment & guardrails
 
 Credentials come **only** from environment variables; tokens are sent only as `Authorization: Bearer` headers and never logged/accepted as tool parameters. The server does not auto-load `.env`.
 
@@ -259,32 +293,43 @@ Credentials come **only** from environment variables; tokens are sent only as `A
 | --- | --- | --- |
 | `OANDA_API_TOKEN` | empty | OANDA API token; required for broker calls, secret. |
 | `OANDA_ACCOUNT_ID` | empty | Account ID; required for broker calls. |
-| `OANDA_ENV` | practice | practice (`api-fxpractice.oanda.com`) or live (`api-fxtrade.oanda.com`). |
-| `OANDA_ALLOW_LIVE` | 0 | Live **mutations** refuse without 1. Not a recommendation to use live. |
-| `OANDA_TRADING_DISABLED` | 0 | 1 blocks every broker mutation; reads/previews still work. Example file safely sets 1. |
-| `DEFAULT_INSTRUMENT` | EUR_USD | Exact account-available instrument/alias. |
-| `DEFAULT_GRANULARITY` | M15 | Candle/reference default. |
-| `DEFAULT_UNITS` | 1 | Size when omitted. |
-| `DEFAULT_RISK_PER_TRADE` | 25 | Account-currency risk budget when risk sizing omits amount. |
-| `MAX_RISK_PER_TRADE` | 100 | Maximum modeled loss in account currency. |
-| `MAX_UNITS` | 100000 | Extra cap in addition to instrument limit. |
-| `MAX_EXPOSURE` | 100000 | Proposed order notional + current filled `positionValue`, account currency. |
-| `DEFAULT_ORDER_EXPIRY` | 3600 | Pending GTD duration, seconds; intent may supply `expires_at`. |
-| `STALE_DATA_SECONDS` | 30 | Older quotes reject preparation/placement; reads mark stale. |
-| `PRICE_DRIFT_TOLERANCE` | 3 | **Instrument pips**, `10^pipLocation`, not raw price units. Market payload includes a fixed `priceBound`. |
-| `CONFIRMATION_TTL_SECONDS` | 120 | Single-use preview TTL. |
-| `DUPLICATE_WINDOW_SECONDS` | 120 | Recent in-process logical-order reservation window. Unresolved outcomes have a separate process-lifetime reservation. |
+| `OANDA_ENV` | `practice` | `practice` (`api-fxpractice.oanda.com`) or `live` (`api-fxtrade.oanda.com`). |
+| `OANDA_ALLOW_LIVE` | `0` | Live **mutations** refuse without `1`. Not a recommendation to use live. |
+| `OANDA_TRADING_DISABLED` | `0` | `1` blocks every broker mutation; reads/previews still work. Example file and `launch-mcp` safely default to `1`. |
+| `DEFAULT_INSTRUMENT` | `EUR_USD` | Exact account-available instrument/alias. |
+| `DEFAULT_GRANULARITY` | `M15` | Candle/reference default. |
+| `DEFAULT_UNITS` | `1` | Size when omitted. |
+| `DEFAULT_RISK_PER_TRADE` | `25` | Account-currency risk budget when risk sizing omits amount. |
+| `MAX_RISK_PER_TRADE` | `100` | Maximum modeled loss in account currency. |
+| `MAX_UNITS` | `100000` | Extra cap in addition to instrument limit. |
+| `MAX_EXPOSURE` | `100000` | Proposed order notional + current filled `positionValue`, account currency. |
+| `DEFAULT_ORDER_EXPIRY` | `3600` | Pending GTD duration, seconds; intent may supply `expires_at` or `expires_in_seconds`. |
+| `STALE_DATA_SECONDS` | `30` | Older quotes reject preparation/placement; reads mark stale. |
+| `PRICE_DRIFT_TOLERANCE` | `3` | **Instrument pips**, `10^pipLocation`, not raw price units. Market payload includes a fixed `priceBound`. |
+| `CONFIRMATION_TTL_SECONDS` | `120` | Single-use preview TTL. |
+| `DUPLICATE_WINDOW_SECONDS` | `120` | Recent in-process logical-order reservation window. Unresolved outcomes have a separate process-lifetime reservation. |
 | `INSTRUMENT_ALIASES` | SPX/EU/GU map | JSON map; supplying it replaces defaults, never fuzzy matches. |
+| `ALLOWED_INSTRUMENTS` | unset (unrestricted) | Optional comma-separated list or JSON array of canonical OANDA instruments (e.g. `EUR_USD,GBP_USD,USD_JPY`). |
+| `MAX_OPEN_POSITIONS` | unset (unrestricted) | Optional integer ≥ 1 capping distinct open instruments (scaling into an already-open instrument is still allowed). |
+| `MAX_OPEN_POSITIONS_INCLUDE_PENDING` | `1` | When `1`, distinct instruments with pending entry orders (`LIMIT`/`STOP`/`MARKET_IF_TOUCHED`) also count toward `MAX_OPEN_POSITIONS`. |
+| `MAX_DAILY_LOSS` | unset (unrestricted) | Optional positive amount in account currency. Computed from actual OANDA session transactions (`ORDER_FILL`, `DAILY_FINANCING`, `DIVIDEND_ADJUSTMENT`), never cumulative lifetime `account["pl"]`. Fails closed on broker error or transaction pagination truncation. |
+| `DAILY_LOSS_RESET_TZ` | `America/New_York` | IANA timezone for FX trading-day rollover used by `MAX_DAILY_LOSS` and `get_daily_summary`. |
+| `DAILY_LOSS_RESET_HOUR` | `17` | Hour (0–23) in `DAILY_LOSS_RESET_TZ` when the trading day rolls over (`17` = 5pm NY FX close). |
+| `DAILY_LOSS_MODE` | `realized_plus_unrealized_drawdown` | How daily loss is calculated: `realized`, `realized_plus_unrealized_drawdown` (ignores unrealized profit), or `net_daily` (realized + unrealized). |
+| `DAILY_LOSS_INCLUDE_PROSPECTIVE` | `0` | When `1`, rejects orders if `daily_loss + modeled_stop_risk > MAX_DAILY_LOSS`. |
+| `APPROVAL_MAX_DRIFT_PIPS` | `25` | Default maximum drift in instrument pips allowed between `reference_price` and current quote on one-tap `prepare_order` re-prepare. |
+
+Guardrails are enforced on `prepare_order`, `place_order`, and `modify_order`. Pure-reducing market orders (`estimated_units_opened == 0`) bypass entry guardrails so reducing risk is never blocked.
 
 Configuration is loaded once on startup; restart to change it. The kill-switch environment is also checked at each mutation in-process. Changing a parent shell's environment does not modify an already-running child: **stop/restart the server to apply shell env changes**.
 
 ## Safety and limitations
 
 - `prepare_order` never hits an order-writing endpoint. Its payload is deep-copied; tokens are random, short-lived and bound to exact payloads. Valid placement attempts consume tokens even if revalidation fails. Expired, unknown and reused tokens fail.
-- Placement re-fetches price, account, pending orders and current exposure. The preview estimates with `positionFill=DEFAULT` using the account's hedging mode and existing position. On non-hedging accounts it can reduce opposite exposure before opening new trades. On hedging accounts it opens or extends exposure. Attached exits apply only to newly opened trades. Changed exposure or mode requires a new preview and approval. Exposure can still change after the final read, especially before a pending order fills.
+- Placement re-fetches price, account, pending orders, current exposure, and daily P&L (when `MAX_DAILY_LOSS` is set). The preview estimates with `positionFill=DEFAULT` using the account's hedging mode and existing position. On non-hedging accounts it can reduce opposite exposure before opening new trades. On hedging accounts it opens or extends exposure. Attached exits apply only to newly opened trades. Changed exposure or mode requires a new preview and approval. Exposure can still change after the final read, especially before a pending order fills.
 - Only GETs retry transient failures, up to three attempts. For an unknown outcome, partial fill or mixed close, reconcile the broker's transaction history, pending orders and open positions using the returned IDs before starting a fresh mutation. A process-lifetime guard blocks repeats within the affected scope. Entry and replacement share an instrument scope, close uses instrument, cancel uses order ID, and protective edit uses trade ID. After manual reconciliation, restart the server to clear the guard and prepare again.
 - A full order or closeout fill requires broker transaction and order IDs and matching signed units. For `ALL` closeouts, the request size for comparison comes from preflight. If OANDA rejects cancellation during replacement, the result includes the rejection transaction ID and guidance to inspect the original order.
-- Existing matching pending entry orders reject duplicates beyond the recent window. Run one server process per account. Tokens, recent duplicates and unresolved reservations reside in process memory. They survive reconnect only if the same server process stays running. A restarted stdio process loses all three. Broker orders and positions persist on the broker. v1 has no durable cross-process idempotency.
+- Existing matching pending entry orders reject duplicates beyond the recent window. Run one server process per account. Tokens, recent duplicates, `approval_item_id` dedup, and unresolved reservations reside in process memory. They survive reconnect only if the same server process stays running. A restarted stdio process loses in-process memory; broker orders, positions, and Orca Item states persist.
 - Exposure/margin checks include filled account exposure but **do not reserve potential exposure across multiple different pending orders or unconfirmed previews**. Broker checks remain authoritative; do not treat this as an account-wide portfolio risk system.
 - Market `priceBound` limits adverse entry fills and can cause broker cancellation. An unbounded pending STOP can gap beyond the modeled entry. Stop-loss execution, future conversion, short-side price improvement and changing margin can exceed modeled amounts. The risk model excludes fees and financing. LIMIT/STOP amendments preserve applicable bounds, fill policy and time-in-force. Protective price edits preserve supported expiry and reject custom triggers or unsupported guaranteed and trailing replacements. Cancel-all includes protective orders and can leave positions unprotected. The client must explicitly warn and obtain approval.
 - Position exit updates and cancel-all can apply some broker requests before a later one fails. A failure identifies processed IDs. Cancel-all aborts before sending any cancellation if a selected order has an unresolved reservation. Closing uses current position units fetched just before the request, which another client can still change. Closes and cancels remain subject to kill/live gates and user approval.
@@ -296,9 +341,10 @@ Configuration is loaded once on startup; restart to change it. The kill-switch e
 uv pip install -e '.[dev]'
 env -u OANDA_API_TOKEN -u OANDA_ACCOUNT_ID .venv/bin/pytest -q
 .venv/bin/ruff check src tests
+/bin/sh -n deploy/bin/launch-mcp deploy/bin/launch-listener deploy/bin/check-stale deploy/bin/skip-gap deploy/install.sh
 ```
 
-Offline tests use respx and deny unmocked HTTP, never touch `~/.local/share` (each test gets its own `OANDA_LISTENER_DB`), and never run the real Orca CLI. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers every tool over stdio without credentials. The opt-in practice integration is read-only. It requires practice credentials and `RUN_PRACTICE_TESTS=1`.
+Offline tests use respx and deny unmocked HTTP, never touch `~/.local/share` (each test gets its own `OANDA_LISTENER_DB`), and never run the real Orca CLI. A real MCP SDK subprocess test starts `python -m oanda_mcp.server` and discovers all 22 tools over stdio without credentials. The opt-in practice integration is read-only. It requires practice credentials and `RUN_PRACTICE_TESTS=1`.
 
 ```bash
 OANDA_ENV=practice RUN_PRACTICE_TESTS=1 .venv/bin/pytest -q tests/test_integration_practice.py
@@ -317,17 +363,22 @@ No live-account testing is permitted. Passing mocks do not establish broker/acco
 ```text
 src/oanda_mcp/
   config.py models.py client.py instruments.py
-  pricing.py sizing.py safety.py orders.py outcomes.py service.py
+  pricing.py sizing.py safety.py pnl.py orders.py outcomes.py service.py
   server.py logging_utils.py __init__.py history.py
   realtime/ config.py store.py events.py streaming.py listener.py
             delivery.py alerts.py health.py cli.py
-deploy/ install.sh bin/{launch-listener,launch-mcp,check-stale}
+deploy/ install.sh bin/{launch-listener,launch-mcp,check-stale,skip-gap}
         launchd/com.orca.oanda-listener.plist.template
+docs/   DEPLOY.md BOT_WORKFLOW.md
 tests/
   conftest.py test_client.py test_pricing.py test_sizing.py test_orders.py
-  test_server_tools.py test_mutations.py test_safety_edges.py test_review_regressions.py
+  test_guardrails.py test_one_tap_approval.py test_summary.py
+  test_server_tools.py test_mutations.py test_safety_edges.py
+  test_review_regressions.py test_review_findings.py
+  test_review_findings_2.py test_review_findings_3.py
   test_integration_practice.py test_history.py test_deploy.py
   test_realtime_{events,store_delivery,listener,alerts,health,tools}.py
+  test_realtime_{alert_backfill,margin_calls,skip_gap,v2_schema_priority}.py
   test_integration_practice_listener.py realtime_helpers.py
 ```
 
