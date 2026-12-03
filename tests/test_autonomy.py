@@ -908,3 +908,75 @@ def test_action_journal_large_entry_writes_intact_under_flock(tmp_path):
     read_back = journal.read(limit=10)
     assert read_back["count"] == 1
     assert len(read_back["entries"][0]["target_ids"]) == 60
+
+
+async def test_journal_oserror_on_error_path_never_masks_broker_or_unknown_mutation(
+    broker, tmp_path, monkeypatch
+):
+    """If writing the error-path action journal fails with OSError (e.g. disk full),
+    the original BrokerError / UnknownMutation and reconciliation details still propagate."""
+    from oanda_mcp.client import BrokerError, UnknownMutation
+
+    service = _make_service(broker, tmp_path, bot_name="onda")
+
+    def boom(**_kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(service.journal, "append", boom)
+    try:
+        # 1. modify_position BrokerError still propagates with processed trade IDs.
+        _mock_trades(
+            "EUR_USD",
+            [
+                {
+                    "id": "10",
+                    "state": "OPEN",
+                    "instrument": "EUR_USD",
+                    "currentUnits": "1000",
+                    "price": "1.09500",
+                    "stopLossOrder": {"id": "20", "price": "1.08500", "timeInForce": "GTC"},
+                }
+            ],
+        )
+        respx.put(BASE + ACCOUNT + "/trades/10/orders").respond(
+            400, json={"errorMessage": "rejected"}
+        )
+        with pytest.raises(BrokerError, match="Protective update failed/unknown for 10"):
+            await service.modify_position(
+                "EUR_USD", stop_loss=Decimal("1.09000"), reason="Tighten stop"
+            )
+
+        # 2. close_position UnknownMutation still propagates untouched.
+        respx.get(BASE + ACCOUNT + "/positions/EUR_USD").respond(
+            200,
+            json={
+                "position": {"long": {"units": "1000", "tradeIDs": ["10"]}, "short": {"units": "0"}}
+            },
+        )
+        respx.put(BASE + ACCOUNT + "/positions/EUR_USD/close").mock(
+            side_effect=httpx.ReadTimeout("timed out")
+        )
+        with pytest.raises(UnknownMutation, match="Reconcile"):
+            await service.close_position("EUR_USD", "long", "50%", reason="Partial close")
+
+        # 3. cancel_order BrokerError still propagates with order ID.
+        respx.get(BASE + ACCOUNT + "/orders/77").respond(
+            200,
+            json={
+                "order": {
+                    "id": "77",
+                    "type": "LIMIT",
+                    "state": "PENDING",
+                    "instrument": "EUR_USD",
+                    "units": "1000",
+                    "price": "1.08000",
+                }
+            },
+        )
+        respx.put(BASE + ACCOUNT + "/orders/77/cancel").mock(
+            side_effect=httpx.ReadTimeout("timed out")
+        )
+        with pytest.raises(BrokerError, match="Cancel failed/unknown for 77"):
+            await service.cancel_order("77", reason="Cancel stale entry")
+    finally:
+        await service.client.close()

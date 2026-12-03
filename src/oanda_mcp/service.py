@@ -1,6 +1,7 @@
 """Read tools and explicit order/position maintenance actions."""
 
 import json
+import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -39,6 +40,8 @@ from .pricing import candles, dec, price, require_fresh, round_price
 from .risk import compute_risk_snapshot
 from .safety import SafetyError, broker_id, mutation_allowed
 from .sizing import conversion, floor_units
+
+log = logging.getLogger(__name__)
 
 
 def protective_details(existing, price):
@@ -84,6 +87,42 @@ class TradingService:
     @staticmethod
     def _mutation_fingerprint(tool: str, data: dict) -> str:
         return json.dumps({"tool": tool, "data": data}, sort_keys=True, separators=(",", ":"))
+
+    def _safe_append_error_journal(
+        self,
+        *,
+        bot: str,
+        tool: str,
+        reason: str,
+        instrument: str | None,
+        target_ids: list[str],
+        classification: ClassificationResult,
+        transaction_ids: list[str],
+        error: Exception,
+        detail: str,
+    ) -> None:
+        """Best-effort error-path journal append; never masks BrokerError / UnknownMutation."""
+        err_status = "unknown_mutation" if isinstance(error, UnknownMutation) else "partial_error"
+        try:
+            self.journal.append(
+                timestamp=self.orders.clock(),
+                bot=bot,
+                tool=tool,
+                reason=reason,
+                instrument=instrument,
+                target_ids=target_ids,
+                classification=classification,
+                transaction_ids=transaction_ids,
+                status=err_status,
+                error=detail,
+            )
+        except OSError as journal_err:
+            log.warning(
+                "action_journal_append_failed tool=%s status=%s error=%s",
+                tool,
+                err_status,
+                type(journal_err).__name__,
+            )
 
     def _gate_mutation(
         self,
@@ -705,13 +744,7 @@ class TradingService:
                 except (BrokerError, SafetyError) as error:
                     if is_autonomous:
                         tx_ids = [r["transaction_id"] for r in results if r.get("transaction_id")]
-                        err_status = (
-                            "unknown_mutation"
-                            if isinstance(error, UnknownMutation)
-                            else "partial_error"
-                        )
-                        self.journal.append(
-                            timestamp=self.orders.clock(),
+                        self._safe_append_error_journal(
                             bot=resolved_bot,
                             tool="cancel_order",
                             reason=validated_reason or "",
@@ -719,8 +752,8 @@ class TradingService:
                             target_ids=ids,
                             classification=classification,
                             transaction_ids=tx_ids,
-                            status=err_status,
-                            error=f"{type(error).__name__} on order {id_}: {error}",
+                            error=error,
+                            detail=f"{type(error).__name__} on order {id_}: {error}",
                         )
                     raise BrokerError(
                         f"Cancel failed/unknown for {id_}; previously processed IDs: "
@@ -956,13 +989,7 @@ class TradingService:
                             for tx_id in (r.get("exit_transaction_ids") or {}).values()
                             if tx_id
                         ]
-                        err_status = (
-                            "unknown_mutation"
-                            if isinstance(error, UnknownMutation)
-                            else "partial_error"
-                        )
-                        self.journal.append(
-                            timestamp=self.orders.clock(),
+                        self._safe_append_error_journal(
                             bot=resolved_bot,
                             tool="modify_position",
                             reason=validated_reason or "",
@@ -970,8 +997,8 @@ class TradingService:
                             target_ids=ids,
                             classification=classification,
                             transaction_ids=tx_ids,
-                            status=err_status,
-                            error=f"{type(error).__name__} on trade {id_}: {error}",
+                            error=error,
+                            detail=f"{type(error).__name__} on trade {id_}: {error}",
                         )
                     raise BrokerError(
                         f"Protective update failed/unknown for {id_}; processed trade IDs: "
@@ -1098,13 +1125,7 @@ class TradingService:
                     self.orders.record_outcome(scope, result)
             except (BrokerError, SafetyError) as error:
                 if is_autonomous:
-                    err_status = (
-                        "unknown_mutation"
-                        if isinstance(error, UnknownMutation)
-                        else "partial_error"
-                    )
-                    self.journal.append(
-                        timestamp=self.orders.clock(),
+                    self._safe_append_error_journal(
                         bot=resolved_bot,
                         tool="close_position",
                         reason=validated_reason or "",
@@ -1112,8 +1133,8 @@ class TradingService:
                         target_ids=target_ids,
                         classification=classification,
                         transaction_ids=[],
-                        status=err_status,
-                        error=f"{type(error).__name__}: {error}",
+                        error=error,
+                        detail=f"{type(error).__name__}: {error}",
                     )
                 raise
             if is_autonomous:
