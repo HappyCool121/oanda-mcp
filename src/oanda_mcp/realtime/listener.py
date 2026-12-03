@@ -31,6 +31,7 @@ from .alerts import PriceAlertWatcher
 from .config import ListenerConfig
 from .delivery import OrcaDelivery, deliver_due
 from .events import (
+    EXIT_ORDER_TYPES,
     FORWARDED,
     MARGIN_CALL_TYPES,
     Group,
@@ -41,6 +42,7 @@ from .events import (
     classify,
     display,
     is_late,
+    normalize_exit_type,
     subject_for,
 )
 from .store import (
@@ -118,7 +120,11 @@ class TransactionListener:
 
     def reset_to_cursor(self):
         """Forget everything uncommitted; resume from the durable checkpoint."""
-        self.grouper = Grouper(self.config.group_window, self.clock)
+        self.grouper = Grouper(
+            self.config.group_window,
+            self.clock,
+            exit_change_window=self.config.exit_change_window,
+        )
         self.buffer: dict[int, dict] = {}
         self.highest_seen = self.store.checkpoint
         self.broker_last = self.highest_seen or 0
@@ -653,11 +659,23 @@ class TransactionListener:
         if (
             event is not None
             and event.type == "ORDER_CANCEL"
-            and not event.trade_ids
-            and len(self.grouper.candidates(event)) > 1
+            and (
+                (not event.trade_ids and len(self.grouper.candidates(event)) > 1)
+                or (
+                    not (event.order and event.order.type)
+                    and event.raw.get("reason") in {"CLIENT_REQUEST_REPLACED", "CLIENT_REQUEST"}
+                )
+            )
         ):
-            # Several groups could own this cancel: find its trade before choosing.
+            # Resolve unknown cancel order type/price/trade before grouping so exit cancels
+            # fold into exit_changed (and multi-group cancels pick the right trade).
             await self.resolve_order(event)
+            if (
+                event.order
+                and normalize_exit_type(event.order.type) is not None
+                and event.raw.get("reason") != "LINKED_TRADE_CLOSED"
+            ):
+                event.kinds = {"exit_changed"}
         # From here on: no awaits.
         self.orders.learn(tx)
         self.highest_seen = tx_id
@@ -679,12 +697,22 @@ class TransactionListener:
             ]
         except (BrokerError, SafetyError, KeyError, httpx.HTTPError):
             return
-        info = OrderInfo(order.get("type"), order.get("instrument"), order.get("tradeID"))
+        raw_type = order.get("type")
+        norm_type = normalize_exit_type(raw_type) or raw_type
+        info = OrderInfo(
+            norm_type,
+            order.get("instrument"),
+            str(order["tradeID"]) if order.get("tradeID") is not None else None,
+            price=str(order["price"]) if order.get("price") is not None else None,
+            distance=str(order["distance"]) if order.get("distance") is not None else None,
+        )
         self.orders.remember(str(event.raw.get("orderID")), info)
         event.order = info
         event.instrument = event.instrument or info.instrument
         if info.trade_id:
             event.trade_ids.add(str(info.trade_id))
+            if event.instrument is None:
+                event.instrument = self.orders.instrument_for_trade(info.trade_id)
 
     async def describe_cancelled_order(self, event):
         """Best-effort read-only lookup of the cancelled order's trade and instrument."""
@@ -698,6 +726,24 @@ class TransactionListener:
             return
         info.instrument = trade.get("instrument")
         event.instrument = info.instrument
+
+    async def describe_exit_event(self, event):
+        """Best-effort read-only lookup of instrument for an exit event missing it."""
+        if event.instrument or not event.trade_ids:
+            return
+        tid = next(iter(event.trade_ids))
+        known = self.orders.instrument_for_trade(tid)
+        if known:
+            event.instrument = known
+            return
+        try:
+            trade = (await self.rest.get(f"/trades/{broker_id(str(tid))}"))["trade"]
+        except (BrokerError, SafetyError, KeyError, httpx.HTTPError):
+            return
+        instr = trade.get("instrument")
+        if instr:
+            self.orders.remember_trade_instrument(tid, instr)
+            event.instrument = instr
 
     # ------------------------------------------------------------------ output
     def safe_checkpoint(self, excluding: Group | None = None):
@@ -736,11 +782,11 @@ class TransactionListener:
             key=lambda g: (self._group_priority_and_kind(g)[0], min(g.ids)),
         )
         for group in ready:
-            if not group.instruments:
-                # Only a lone cancel can lack an instrument; look its order up (GET only).
-                for event in group.events:
-                    if event.type == "ORDER_CANCEL" and not event.instrument:
-                        await self.describe_cancelled_order(event)
+            for event in group.events:
+                if event.type == "ORDER_CANCEL" and not event.instrument:
+                    await self.describe_cancelled_order(event)
+                elif event.type in EXIT_ORDER_TYPES and not event.instrument:
+                    await self.describe_exit_event(event)
             recipients = self.store.recipients(group.kinds, group.instruments)
             priority, kind = self._group_priority_and_kind(group)
             if recipients and not self._has_room_for(priority, len(recipients)):

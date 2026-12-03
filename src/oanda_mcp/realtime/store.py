@@ -117,6 +117,7 @@ EVENT_KINDS = {
     "margin_closeout",
     "fill_other",
     "cancel",
+    "exit_changed",
     "margin_call",
     "price_alert",
     "unprotected_trade",

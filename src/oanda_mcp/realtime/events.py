@@ -16,11 +16,36 @@ MARGIN_CALL_TYPES = {
     "MARGIN_CALL_EXTEND",
     "MARGIN_CALL_EXIT",
 }
+EXIT_ORDER_TYPES = {
+    "STOP_LOSS_ORDER",
+    "GUARANTEED_STOP_LOSS_ORDER",
+    "TAKE_PROFIT_ORDER",
+    "TRAILING_STOP_LOSS_ORDER",
+}
+_REST_TO_TX_EXIT_TYPES = {
+    "STOP_LOSS": "STOP_LOSS_ORDER",
+    "GUARANTEED_STOP_LOSS": "GUARANTEED_STOP_LOSS_ORDER",
+    "TAKE_PROFIT": "TAKE_PROFIT_ORDER",
+    "TRAILING_STOP_LOSS": "TRAILING_STOP_LOSS_ORDER",
+    "STOP_LOSS_ORDER": "STOP_LOSS_ORDER",
+    "GUARANTEED_STOP_LOSS_ORDER": "GUARANTEED_STOP_LOSS_ORDER",
+    "TAKE_PROFIT_ORDER": "TAKE_PROFIT_ORDER",
+    "TRAILING_STOP_LOSS_ORDER": "TRAILING_STOP_LOSS_ORDER",
+}
 FORWARDED = {
     "ORDER_FILL",
     "ORDER_CANCEL",
+    *EXIT_ORDER_TYPES,
     *MARGIN_CALL_TYPES,
 }
+
+
+def normalize_exit_type(order_type: str | None) -> str | None:
+    if not order_type:
+        return None
+    return _REST_TO_TX_EXIT_TYPES.get(str(order_type).upper())
+
+
 # Order-creating transactions are not forwarded, but they tell us which trade and
 # instrument an order belongs to, so a later cancel can be described and grouped.
 ORDER_CREATES = {
@@ -117,6 +142,8 @@ class OrderInfo:
     trade_id: str | None = None
     bot: str | None = None
     strategy: str | None = None
+    price: str | None = None
+    distance: str | None = None
 
 
 @dataclass
@@ -136,12 +163,14 @@ class Event:
 
 
 class OrderBook:
-    """Bounded memory of order id -> (type, instrument, trade, tags) learned from the stream."""
+    """Bounded memory of order id -> (type, instrument, trade, tags, price/distance)."""
 
     def __init__(self, limit=5000):
         self.limit = limit
         self.orders: dict[str, OrderInfo] = {}
         self.trade_tags: dict[str, tuple[str | None, str | None]] = {}
+        self.trade_instruments: dict[str, str] = {}
+        self.fill_batches: dict[str, None] = {}
 
     def learn(self, tx: dict):
         tx_type = tx.get("type")
@@ -153,11 +182,31 @@ class OrderBook:
                 b2, s2 = parse_client_extensions(tx.get("clientExtensions"))
                 bot = bot or b2
                 strategy = strategy or s2
+            trade_id = str(tx["tradeID"]) if tx.get("tradeID") is not None else None
+            instrument = tx.get("instrument")
+            if instrument is None and trade_id is not None:
+                instrument = self.trade_instruments.get(trade_id)
+            elif instrument is not None and trade_id is not None:
+                self.remember_trade_instrument(trade_id, instrument)
             self.remember(
                 str(tx["id"]),
-                OrderInfo(tx_type, tx.get("instrument"), tx.get("tradeID"), bot, strategy),
+                OrderInfo(
+                    tx_type,
+                    instrument,
+                    trade_id,
+                    bot,
+                    strategy,
+                    price=str(tx["price"]) if tx.get("price") is not None else None,
+                    distance=str(tx["distance"]) if tx.get("distance") is not None else None,
+                ),
             )
         elif tx_type == "ORDER_FILL":
+            if tx.get("batchID") is not None:
+                self.remember_fill_batch(str(tx["batchID"]))
+            instrument = tx.get("instrument")
+            if instrument:
+                for tid in fill_trade_ids(tx):
+                    self.remember_trade_instrument(tid, instrument)
             bot, strategy = self.tags_for_fill(tx)
             opened = tx.get("tradeOpened")
             if isinstance(opened, dict) and opened.get("tradeID"):
@@ -174,8 +223,21 @@ class OrderBook:
         while len(self.trade_tags) > self.limit:
             self.trade_tags.pop(next(iter(self.trade_tags)))
 
+    def remember_trade_instrument(self, trade_id: str, instrument: str):
+        self.trade_instruments[str(trade_id)] = instrument
+        while len(self.trade_instruments) > self.limit:
+            self.trade_instruments.pop(next(iter(self.trade_instruments)))
+
+    def remember_fill_batch(self, batch_id: str):
+        self.fill_batches[str(batch_id)] = None
+        while len(self.fill_batches) > self.limit:
+            self.fill_batches.pop(next(iter(self.fill_batches)))
+
     def get(self, order_id) -> OrderInfo | None:
         return self.orders.get(str(order_id)) if order_id is not None else None
+
+    def instrument_for_trade(self, trade_id) -> str | None:
+        return self.trade_instruments.get(str(trade_id)) if trade_id is not None else None
 
     def tags_for_fill(self, tx: dict) -> tuple[str | None, str | None]:
         bot, strategy = extract_fill_tags(tx)
@@ -214,6 +276,7 @@ def classify(tx: dict, orders: OrderBook | None = None, delayed=False) -> Event 
         return None
     order, trade_ids, instrument = None, set(), tx.get("instrument")
     bot, strategy = None, None
+    batch_id = str(tx["batchID"]) if tx.get("batchID") is not None else None
     if type_ == "ORDER_FILL":
         kinds = {"fill", FILL_KINDS.get(tx.get("reason"), ("fill_other", ""))[0]}
         trade_ids = fill_trade_ids(tx)
@@ -221,12 +284,37 @@ def classify(tx: dict, orders: OrderBook | None = None, delayed=False) -> Event 
             bot, strategy = orders.tags_for_fill(tx)
         else:
             bot, strategy = extract_fill_tags(tx)
+    elif type_ in EXIT_ORDER_TYPES:
+        reason = tx.get("reason")
+        if reason == "ON_FILL":
+            return None
+        if orders is not None and batch_id is not None and batch_id in orders.fill_batches:
+            return None
+        raw_tid = tx.get("tradeID")
+        if not raw_tid:
+            return None
+        tid = str(raw_tid)
+        trade_ids = {tid}
+        if instrument is None and orders is not None:
+            instrument = orders.instrument_for_trade(tid)
+        replaces_id = tx.get("replacesOrderID")
+        order = orders.get(replaces_id) if (orders is not None and replaces_id) else None
+        if instrument is None and order is not None:
+            instrument = order.instrument
+        kinds = {"exit_changed"}
     elif type_ == "ORDER_CANCEL":
-        kinds = {"cancel"}
         order = (orders.get(tx.get("orderID")) if orders else None) or OrderInfo()
         instrument = instrument or order.instrument
         if order.trade_id:
             trade_ids = {str(order.trade_id)}
+            if instrument is None and orders is not None:
+                instrument = orders.instrument_for_trade(order.trade_id)
+        cancel_reason = tx.get("reason")
+        is_exit_order = normalize_exit_type(order.type) is not None
+        if is_exit_order and cancel_reason != "LINKED_TRADE_CLOSED":
+            kinds = {"exit_changed"}
+        else:
+            kinds = {"cancel"}
     else:
         kinds = {"margin_call"}
     return Event(
@@ -236,13 +324,38 @@ def classify(tx: dict, orders: OrderBook | None = None, delayed=False) -> Event 
         kinds=kinds,
         instrument=instrument,
         trade_ids=trade_ids,
-        batch_id=str(tx["batchID"]) if tx.get("batchID") else None,
+        batch_id=batch_id,
         time=tx.get("time"),
         delayed=delayed,
         order=order,
         bot=bot,
         strategy=strategy,
     )
+
+
+def _is_exit_change_event(event: Event) -> bool:
+    return "exit_changed" in event.kinds
+
+
+def _is_cancel_replaced_pair(cancel_ev: Event, create_ev: Event) -> bool:
+    if cancel_ev.type != "ORDER_CANCEL" or create_ev.type not in EXIT_ORDER_TYPES:
+        return False
+    if cancel_ev.raw.get("reason") != "CLIENT_REQUEST_REPLACED":
+        return False
+    if str(cancel_ev.raw.get("replacedByOrderID") or "") == str(create_ev.id):
+        return True
+    if str(create_ev.raw.get("replacesOrderID") or "") == str(cancel_ev.raw.get("orderID") or ""):
+        return True
+    if cancel_ev.batch_id and create_ev.batch_id and cancel_ev.batch_id == create_ev.batch_id:
+        cancel_type = normalize_exit_type(cancel_ev.order.type if cancel_ev.order else None)
+        if cancel_type is None or cancel_type == create_ev.type:
+            if (
+                not cancel_ev.trade_ids
+                or not create_ev.trade_ids
+                or (cancel_ev.trade_ids & create_ev.trade_ids)
+            ):
+                return True
+    return False
 
 
 @dataclass
@@ -252,17 +365,34 @@ class Group:
     window: float = 2.0
 
     @property
+    def is_exit_change(self) -> bool:
+        return bool(self.events) and all(_is_exit_change_event(e) for e in self.events)
+
+    @property
     def trade_ids(self) -> set[str]:
         return set().union(*(event.trade_ids for event in self.events))
 
     def matches(self, event: Event) -> bool:
         """Same OANDA batch (unless both sides name disjoint trades), or the same trade
         within `window` seconds of BROKER event time (not local processing time).
+        Exit-change events coalesce across trades/instruments within their burst window.
         Margin-call events never fold with any other event (even with the same batchID)."""
         if event.type in MARGIN_CALL_TYPES or any(
             other.type in MARGIN_CALL_TYPES for other in self.events
         ):
             return False
+        if _is_exit_change_event(event):
+            if self.is_exit_change:
+                return any(
+                    (event.batch_id and other.batch_id == event.batch_id)
+                    or self._close_in_time(event, other)
+                    for other in self.events
+                )
+            # An unknown-type CLIENT_REQUEST_REPLACED cancel waiting in a group pairs with its
+            # replacement exit order and promotes that group to exit_changed.
+            return any(_is_cancel_replaced_pair(other, event) for other in self.events)
+        if self.is_exit_change:
+            return any(_is_cancel_replaced_pair(event, other) for other in self.events)
         known = self.trade_ids
         disjoint = bool(event.trade_ids) and bool(known) and not (event.trade_ids & known)
         for other in self.events:
@@ -301,15 +431,17 @@ class Group:
 
 
 class Grouper:
-    """Fold events of one batch, or one trade within `window` seconds of broker time.
+    """Fold events of one batch, one trade within `window` seconds, or exit changes
+    within `exit_change_window` seconds of broker time.
 
     A group becomes ready `window` seconds of local time after it opened, also for
     replayed events, so a linked cancel read from the stream right after replay still
     joins its fill. Groups leave the grouper only via `remove`, after they are committed.
     """
 
-    def __init__(self, window=2.0, clock=time.monotonic):
+    def __init__(self, window=2.0, clock=time.monotonic, exit_change_window=3.0):
         self.window = window
+        self.exit_change_window = exit_change_window
         self.clock = clock
         self.groups: list[Group] = []
 
@@ -326,9 +458,19 @@ class Grouper:
             sharing = [g for g in matches if event.trade_ids & g.trade_ids]
             matches = sharing if len(sharing) == 1 else []
         if matches:
-            matches[0].events.append(event)
-            return matches[0]
-        group_window = 0.0 if is_margin_call else self.window
+            target = matches[0]
+            target.events.append(event)
+            if _is_exit_change_event(event) or target.is_exit_change:
+                for member in target.events:
+                    member.kinds = {"exit_changed"}
+                target.window = max(target.window, self.exit_change_window)
+            return target
+        if is_margin_call:
+            group_window = 0.0
+        elif _is_exit_change_event(event):
+            group_window = self.exit_change_window
+        else:
+            group_window = self.window
         group = Group(opened_at=self.clock(), events=[event], window=group_window)
         self.groups.append(group)
         return group
@@ -440,7 +582,184 @@ def primary(group: Group) -> Event:
     return group.events[0]
 
 
+@dataclass
+class ExitChange:
+    action: str  # "moved" | "added" | "removed"
+    exit_type: str
+    instrument: str | None
+    trade_id: str | None
+    old_value: str | None
+    new_value: str | None
+    tx_ids: list[int] = field(default_factory=list)
+
+
+def _exit_value_from_create(tx: dict, exit_type: str) -> str | None:
+    key = "distance" if exit_type == "TRAILING_STOP_LOSS_ORDER" else "price"
+    val = tx.get(key)
+    return str(val) if val is not None else None
+
+
+def _exit_value_from_info(info: OrderInfo | None, exit_type: str) -> str | None:
+    if info is None:
+        return None
+    return info.distance if exit_type == "TRAILING_STOP_LOSS_ORDER" else info.price
+
+
+def fold_exit_changes(group: Group) -> list[ExitChange]:
+    """Fold cancel+replace exit pairs and standalone add/remove events into clean ExitChanges."""
+    ordered = sorted(group.events, key=lambda e: e.id)
+    cancels = [e for e in ordered if e.type == "ORDER_CANCEL"]
+    creates = [e for e in ordered if e.type in EXIT_ORDER_TYPES]
+    matched_cancels: set[int] = set()
+    matched_creates: set[int] = set()
+    raw_changes: list[ExitChange] = []
+
+    for c in cancels:
+        for r in creates:
+            if r.id in matched_creates:
+                continue
+            if _is_cancel_replaced_pair(c, r):
+                matched_cancels.add(c.id)
+                matched_creates.add(r.id)
+                exit_type = r.type
+                old_val = _exit_value_from_info(c.order, exit_type) or _exit_value_from_info(
+                    r.order, exit_type
+                )
+                new_val = _exit_value_from_create(r.raw, exit_type)
+                tid = (
+                    str(r.raw["tradeID"])
+                    if r.raw.get("tradeID") is not None
+                    else (c.order.trade_id if c.order else None)
+                )
+                raw_changes.append(
+                    ExitChange(
+                        action="moved",
+                        exit_type=exit_type,
+                        instrument=r.instrument or c.instrument,
+                        trade_id=tid,
+                        old_value=old_val,
+                        new_value=new_val,
+                        tx_ids=[c.id, r.id],
+                    )
+                )
+                break
+
+    for r in creates:
+        if r.id in matched_creates:
+            continue
+        exit_type = r.type
+        new_val = _exit_value_from_create(r.raw, exit_type)
+        tid = str(r.raw["tradeID"]) if r.raw.get("tradeID") is not None else None
+        if r.raw.get("replacesOrderID") or r.raw.get("reason") == "REPLACEMENT":
+            old_val = _exit_value_from_info(r.order, exit_type)
+            raw_changes.append(
+                ExitChange(
+                    action="moved",
+                    exit_type=exit_type,
+                    instrument=r.instrument,
+                    trade_id=tid,
+                    old_value=old_val,
+                    new_value=new_val,
+                    tx_ids=[r.id],
+                )
+            )
+        else:
+            raw_changes.append(
+                ExitChange(
+                    action="added",
+                    exit_type=exit_type,
+                    instrument=r.instrument,
+                    trade_id=tid,
+                    old_value=None,
+                    new_value=new_val,
+                    tx_ids=[r.id],
+                )
+            )
+
+    for c in cancels:
+        if c.id in matched_cancels:
+            continue
+        exit_type = normalize_exit_type(c.order.type if c.order else None) or "STOP_LOSS_ORDER"
+        old_val = _exit_value_from_info(c.order, exit_type)
+        tid = c.order.trade_id if c.order else None
+        raw_changes.append(
+            ExitChange(
+                action="removed",
+                exit_type=exit_type,
+                instrument=c.instrument,
+                trade_id=tid,
+                old_value=old_val,
+                new_value=None,
+                tx_ids=[c.id],
+            )
+        )
+
+    # Coalesce consecutive moves for the same (trade_id, exit_type) within one burst.
+    coalesced: list[ExitChange] = []
+    by_key: dict[tuple[str, str], ExitChange] = {}
+    for ch in sorted(raw_changes, key=lambda x: min(x.tx_ids)):
+        key = (ch.trade_id, ch.exit_type) if ch.trade_id else None
+        if key and ch.action == "moved" and key in by_key and by_key[key].action == "moved":
+            prev = by_key[key]
+            prev.new_value = ch.new_value
+            prev.instrument = prev.instrument or ch.instrument
+            prev.tx_ids.extend(ch.tx_ids)
+        else:
+            coalesced.append(ch)
+            if key:
+                by_key[key] = ch
+    return coalesced
+
+
+def format_exit_change_line(change: ExitChange) -> str:
+    name = display(change.instrument)
+    label = ORDER_LABELS.get(change.exit_type, "exit")
+    trade_part = f" (trade {change.trade_id})" if change.trade_id else ""
+    if change.exit_type == "TRAILING_STOP_LOSS_ORDER":
+        if change.action == "moved":
+            if change.old_value and change.new_value:
+                return (
+                    f"{name} trailing stop distance moved "
+                    f"{change.old_value} → {change.new_value}{trade_part}"
+                )
+            return f"{name} trailing stop distance set to {change.new_value}{trade_part}"
+        if change.action == "added":
+            return f"{name} trailing stop added (distance {change.new_value}){trade_part}"
+        if change.old_value:
+            return f"{name} trailing stop removed (was distance {change.old_value}){trade_part}"
+        return f"{name} trailing stop removed{trade_part}"
+    if change.action == "moved":
+        if change.old_value and change.new_value:
+            return f"{name} {label} moved {change.old_value} → {change.new_value}{trade_part}"
+        return f"{name} {label} moved to {change.new_value}{trade_part}"
+    if change.action == "added":
+        return f"{name} {label} added at {change.new_value}{trade_part}"
+    if change.old_value:
+        return f"{name} {label} removed (was {change.old_value}){trade_part}"
+    return f"{name} {label} removed{trade_part}"
+
+
+def _exit_changes_header(changes: list[ExitChange]) -> str:
+    if len(changes) == 1:
+        return format_exit_change_line(changes[0])
+    n_trades = len({c.trade_id for c in changes if c.trade_id}) or len(changes)
+    if all(
+        c.action == "moved" and c.exit_type in {"STOP_LOSS_ORDER", "GUARANTEED_STOP_LOSS_ORDER"}
+        for c in changes
+    ):
+        return f"Stop-losses moved on {n_trades} trades"
+    if all(c.action == "moved" and c.exit_type == "TAKE_PROFIT_ORDER" for c in changes):
+        return f"Take-profits moved on {n_trades} trades"
+    if all(c.exit_type == "TRAILING_STOP_LOSS_ORDER" for c in changes):
+        return f"Trailing stops updated on {n_trades} trades"
+    return f"Exit changes on {n_trades} trades"
+
+
 def subject_for(group: Group, currency: str | None) -> str:
+    if group.is_exit_change:
+        changes = fold_exit_changes(group)
+        text = _exit_changes_header(changes) if changes else "Exit updated"
+        return ("[delayed] " if group.delayed else "") + text
     lead = primary(group)
     if lead.type == "ORDER_FILL":
         text = _fill_subject(lead.raw, currency, bot=lead.bot, strategy=lead.strategy)
@@ -496,6 +815,30 @@ def _event_lines(event: Event, currency: str | None) -> list[str]:
 
 
 def body_for(group: Group, currency: str | None) -> str:
+    if group.is_exit_change:
+        changes = fold_exit_changes(group)
+        header = _exit_changes_header(changes) if changes else "Exit updated"
+        trades = sorted(set().union(*(e.trade_ids for e in group.events)), key=int)
+        lead = sorted(group.events, key=lambda e: e.id)[0]
+        lines = [
+            "OANDA practice-account exit change (informational notification from oanda-listener).",
+            "",
+            header,
+            "",
+        ]
+        for change in changes:
+            lines.append(f"- {format_exit_change_line(change)}")
+        lines += [
+            "",
+            f"Trade IDs: {', '.join(trades) or 'n/a'}",
+            f"Transaction IDs: {', '.join(str(i) for i in sorted(group.ids))}",
+            f"Event time: {lead.time}",
+            "Delivery: "
+            + ("DELAYED (caught up after a reconnect or downtime)" if group.delayed else "live"),
+            "",
+            "No reply is needed. The listener is read-only and never trades.",
+        ]
+        return "\n".join(lines)
     lead = primary(group)
     trades = sorted(set().union(*(e.trade_ids for e in group.events)), key=int)
     lines = [

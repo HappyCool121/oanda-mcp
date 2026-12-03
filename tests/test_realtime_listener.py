@@ -336,7 +336,7 @@ async def test_unknown_cancel_is_described_with_read_only_lookups(harness):
     await run_until_closed(listener)
     await settle(harness, listener)
     (subject,) = subjects(harness["store"])
-    assert "USD/JPY stop-loss order 77 for trade 9 cancelled (CLIENT_REQUEST)" in subject
+    assert "USD/JPY stop-loss removed (trade 9)" in subject
     assert all(call.request.method == "GET" for call in respx.calls)
 
 
