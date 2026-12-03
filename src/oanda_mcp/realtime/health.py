@@ -9,6 +9,7 @@ from .store import Store
 
 NEW_YORK = ZoneInfo("America/New_York")
 STALE_AFTER_SECONDS = 120
+ALERT_DROP_ATTENTION_SECONDS = 24 * 3600
 
 
 def fx_market_open(now: datetime) -> bool:
@@ -150,26 +151,42 @@ def conditions(store: Store, now: datetime) -> list[tuple[str, str, str]]:
             )
         )
 
+    backfill_error = store.get_meta("pricing_backfill_error")
+    if backfill_error:
+        found.append(
+            (
+                "pricing_backfill",
+                backfill_error,
+                f"price alert M1 candle backfill failing ({backfill_error})",
+            )
+        )
+
     dropped_alerts = _int(store.get_meta("dropped_alert_messages")) or 0
     if dropped_alerts > 0:
         last_drop = store.get_meta("last_alert_drop_at")
-        # Keyed on (count, last_drop) so check-stale alerts once when drops happen and
-        # stays quiet afterwards unless additional alerts are dropped later.
-        found.append(
-            (
-                "alert_drops",
-                f"{dropped_alerts}:{last_drop or ''}",
-                f"{dropped_alerts} queued price alert message(s) dropped "
-                f"(alert outbox cap {store.max_alert_outbox}; "
-                f"last drop {last_drop or 'unknown'})",
+        drop_age = _age(last_drop, now)
+        recent_drop = drop_age is None or drop_age <= ALERT_DROP_ATTENTION_SECONDS
+        saturated = store.queued_alert_count() >= store.max_alert_outbox
+        if recent_drop or saturated:
+            # Scoped to a 24h recency window or active alert-outbox saturation so
+            # historical drops do not pin needs_attention=True forever, while keying on
+            # (count, last_drop) ensures check-stale alerts once per drop burst.
+            found.append(
+                (
+                    "alert_drops",
+                    f"{dropped_alerts}:{last_drop or ''}",
+                    f"{dropped_alerts} queued price alert message(s) dropped "
+                    f"(alert outbox cap {store.max_alert_outbox}; "
+                    f"last drop {last_drop or 'unknown'})",
+                )
             )
-        )
     return found
 
 
 def listener_status(store: Store, now: datetime | None = None) -> dict:
+    """Strictly read-only health snapshot; never mutates alerts or metadata so it cannot
+    race with PriceAlertWatcher's M1 candle sleep backfill."""
     now = now or datetime.now(UTC)
-    store.expire_alerts(now)
     meta = {key: store.get_meta(key) for key in STATUS_KEYS}
     heartbeat_age = _age(meta["last_heartbeat_at"], now)
     active = conditions(store, now)
@@ -231,7 +248,16 @@ STATUS_KEYS = (
     "replay_error",
 )
 
-CONDITIONS = ("heartbeat", "gap", "lag", "backlog", "pricing", "replay", "alert_drops")
+CONDITIONS = (
+    "heartbeat",
+    "gap",
+    "lag",
+    "backlog",
+    "pricing",
+    "pricing_backfill",
+    "replay",
+    "alert_drops",
+)
 
 
 def check_stale(store: Store, now: datetime | None = None) -> tuple[int, str]:
@@ -239,10 +265,11 @@ def check_stale(store: Store, now: datetime | None = None) -> tuple[int, str]:
 
     Conditions: heartbeat silence (market hours only), an open transaction gap, a cursor
     stuck behind OANDA, an undelivered outbox backlog, a silent pricing stream while
-    alerts are active, failing replay, and dropped price alerts (`alert_drops`, keyed on
-    the monotonic drop count + timestamp so each drop burst alerts once without spamming).
-    Each claims its own outage key atomically, so concurrent checks report it once; a
-    condition that clears re-arms.
+    alerts are active, failing M1 alert backfill (`pricing_backfill`), failing replay, and
+    recent or saturated dropped price alerts (`alert_drops`, keyed on the drop count +
+    timestamp so each drop burst alerts once without spamming and clears after 24h when
+    the alert outbox is below cap). Each claims its own outage key atomically, so
+    concurrent checks report it once; a condition that clears re-arms.
     """
     now = now or datetime.now(UTC)
     active = conditions(store, now)

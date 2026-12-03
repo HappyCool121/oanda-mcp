@@ -293,10 +293,23 @@ class PriceAlertWatcher:
         min_created = min(created_times) if created_times else None
 
         last_seen = self._load_pricing_last_seen()
+        seen_dt = parse_time(last_seen.get(instrument))
         if start_override is not None:
-            window_start = start_override
+            # Never erase an earlier un-backfilled window (e.g. a failed startup backfill):
+            # extend window_start back to seen_dt when earlier than start_override.
+            if seen_dt is not None and seen_dt < start_override:
+                window_start = seen_dt
+            elif (
+                instrument in self.failed_backfill_instruments
+                and min_created is not None
+                and min_created < start_override
+            ):
+                window_start = min_created
+            else:
+                window_start = start_override
+            if min_created is not None and window_start < min_created:
+                window_start = min_created
         else:
-            seen_dt = parse_time(last_seen.get(instrument))
             if seen_dt is not None and min_created is not None:
                 window_start = max(seen_dt, min_created)
             else:
@@ -328,12 +341,16 @@ class PriceAlertWatcher:
         try:
             while cursor < window_end:
                 chunk_end = min(cursor + chunk, window_end)
+                is_live_tail = end_override is None and chunk_end == window_end
                 params = {
                     "granularity": "M1",
                     "price": "BA",
                     "from": iso(cursor),
-                    "to": iso(chunk_end),
                 }
+                # Omit `to` on the final live-edge chunk so positive local clock skew
+                # never causes OANDA HTTP 400 "Time is in the future".
+                if not is_live_tail:
+                    params["to"] = iso(chunk_end)
                 raw = await self.rest.request(
                     "GET", f"/v3/instruments/{instrument}/candles", params=params
                 )

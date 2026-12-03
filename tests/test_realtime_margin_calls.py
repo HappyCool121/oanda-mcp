@@ -469,3 +469,95 @@ async def test_run_listener_e2e_margin_call_preempts_50_alerts_and_reconnect_rep
     assert check.checkpoint == 404
     check.close()
     assert all(call.request.method == "GET" for call in respx.calls)
+
+
+async def test_margin_call_arriving_when_tx_outbox_is_full_drains_and_delivers_via_critical_reserve(
+    tmp_path,
+):
+    """Finding 4 regression: when normal transaction outbox is at max_outbox (outbox_room <= 0),
+    a newly arriving MARGIN_CALL_ENTER on the stream must STILL drain into the grouper, flush
+    via critical_outbox_room, and deliver ahead of queued normal fills while Priority 1 fills
+    remain paused without loss."""
+    from oanda_mcp.realtime.delivery import deliver_due
+
+    from .realtime_helpers import fill as normal_fill
+
+    store = store_at(tmp_path / "full_mc.sqlite3")
+    store.seed_default_subscription("anda", DEFAULT_CHAT)
+    store.set_capacity(max_outbox=2, max_alert_outbox=200)
+    store.commit_group([1], [("anda", DEFAULT_CHAT)], "prior-fill-1", "b", 1, "oanda-tx-1")
+    store.commit_group([2], [("anda", DEFAULT_CHAT)], "prior-fill-2", "b", 2, "oanda-tx-2")
+    store.advance_checkpoint(100)
+    store.set_meta("account_currency", "USD")
+    assert store.outbox_room() == 0
+    assert store.critical_outbox_room() > 0
+
+    stream = FakeResponse(
+        [
+            heartbeat(100),  # triggers backpressure paused=True
+            {"id": "101", "type": "DAILY_FINANCING", "time": LIVE_TIME},  # non-forwarded
+            mc_enter(102, batch=102, time=LIVE_TIME),  # Priority 0 emergency!
+            normal_fill(103, trade="90", time=LIVE_TIME),  # Priority 1: must stay paused!
+        ]
+    )
+    rest = ReadOnlyClient(SETTINGS)
+    clock = FakeClock()
+
+    async def noop_sleep(_):
+        await asyncio.sleep(0)
+
+    listener = TransactionListener(
+        ListenerConfig(db_path=tmp_path / "full_mc.sqlite3", group_window=2.0, max_outbox=2),
+        store,
+        rest,
+        FakeStreamHTTP([stream]),
+        clock=clock,
+        sleep=noop_sleep,
+    )
+    with pytest.raises(StreamError):
+        await listener.connect_once()
+
+    # 101 (ignored) and 102 (MARGIN_CALL_ENTER) drained and flushed via critical reserve!
+    # 103 (Priority 1 fill) remained paused without loss.
+    assert store.checkpoint == 102
+    assert listener.highest_seen == 102
+    assert store.get_meta("backpressure_since") is not None
+    assert store.queued_tx_count() == 3  # 2 normal fills + 1 P0 margin call in reserve!
+    mc_rows = [m for m in store.queued_messages() if m["kind"] == "margin_call"]
+    assert len(mc_rows) == 1
+    assert mc_rows[0]["subject"] == "Margin call entered"
+    assert mc_rows[0]["priority"] == PRIORITY_CRITICAL
+
+    # Delivery sends the P0 margin call FIRST, ahead of the 2 older Priority 1 fills!
+    delivered_order = []
+
+    class FakeDeliv:
+        async def send(self, bot, chat, subject, body):
+            delivered_order.append(subject)
+            return DeliveryResult(True, message_id="m")
+
+    await deliver_due(store, FakeDeliv(), now=1000.0)
+    assert delivered_order == ["Margin call entered", "prior-fill-1", "prior-fill-2"]
+    assert store.queued_count() == 0
+
+    # Once outbox drains, Priority 1 fill 103 is replayed/processed cleanly!
+    respx.get(BASE + ACCOUNT + "/summary").mock(
+        return_value=httpx.Response(
+            200, json={"account": {"currency": "USD", "lastTransactionID": "103"}}
+        )
+    )
+    respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(
+        return_value=httpx.Response(
+            200, json={"transactions": [normal_fill(103, trade="90", time=LIVE_TIME)]}
+        )
+    )
+    await listener.step()
+    clock.advance(2.5)
+    await listener.flush_ready()
+    assert store.checkpoint == 103
+    assert store.get_meta("backpressure_since") is None
+    (fill_msg,) = store.queued_messages()
+    assert "Transaction IDs: 103" in fill_msg["body"]
+
+    await rest.close()
+    store.close()

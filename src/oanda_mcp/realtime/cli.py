@@ -81,7 +81,7 @@ def command_migrate(args):
         print("migrate refused: OANDA_ENV must be practice (or unset)", file=sys.stderr)
         return 2
     account_id = os.environ.get("OANDA_ACCOUNT_ID")
-    binding = ("practice", account_id) if env == "practice" and account_id else None
+    binding = ("practice", account_id) if account_id else None
     try:
         result = migrate_database(db_path_from_env(), binding=binding)
     except (StoreError, sqlite3.Error) as exc:

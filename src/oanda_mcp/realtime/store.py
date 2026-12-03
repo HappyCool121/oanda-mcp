@@ -587,7 +587,7 @@ class Store:
         """Room for normal transaction messages: queued price alerts never starve transactions."""
         return self.max_outbox - self.queued_tx_count()
 
-    def critical_outbox_room(self, recipient_count: int) -> int:
+    def critical_outbox_room(self, recipient_count: int = 1) -> int:
         """Room for Priority 0 events (margin calls, closeouts, gap incidents): reserves extra
         headroom above max_outbox so emergencies are never blocked by fills or alerts."""
         reserve = max(int(recipient_count) * 4, 20)
@@ -788,6 +788,33 @@ class Store:
             ).rowcount
             if changed != 1:
                 raise ValueError("the open gap changed while authorizing skip")
+
+    def apply_skipped_gap(
+        self,
+        from_id: int,
+        final_to_id: int,
+        resolution: str,
+        checkpoint: int | None,
+    ) -> bool:
+        """Atomically shrink/close an authorized gap, record `last_skipped_range`, and
+        advance the checkpoint inside a single BEGIN IMMEDIATE transaction."""
+        from_id, final_to_id = int(from_id), int(final_to_id)
+        if final_to_id < from_id:
+            raise ValueError("final_to_id must be >= from_id")
+        with self.transaction() as db:
+            changed = db.execute(
+                "UPDATE gaps SET to_id = ?, closed_ms = ?, resolution = ? "
+                "WHERE from_id = ? AND closed_ms IS NULL AND skip_authorized_ms IS NOT NULL",
+                (final_to_id, now_ms(), resolution, from_id),
+            ).rowcount
+            if changed != 1:
+                return False
+            self.set_meta(
+                "last_skipped_range", f"{from_id}-{final_to_id} skipped by operator", db
+            )
+            if checkpoint is not None:
+                self._advance(db, checkpoint)
+        return True
 
     def close_skipped_gap(self, from_id: int, to_id: int, resolution: str):
         """Close an authorized gap with its final (possibly shrunk) `to_id`."""

@@ -428,3 +428,173 @@ async def test_gap_cleared_revokes_skip_when_start_id_is_in_buffer(tmp_path):
     assert listener.highest_seen == 100
     await rest.close()
     store.close()
+
+
+async def test_shrunk_skip_is_atomic_and_crash_recovery_never_skips_buffered_tx(tmp_path):
+    """Finding 5 regression: shrinking a skip before a buffered transaction commits gap
+    shrink/close, last_skipped_range, and safe checkpoint atomically. Even if an earlier
+    pending group holds the checkpoint below the gap and the process crashes right after
+    gap_cleared(), restarting replays the earlier group, skips only 101-102, and NEVER
+    skips 103."""
+    store = store_at(tmp_path / "atomic_shrink.sqlite3")
+    store.seed_default_subscription("anda", "c1")
+    store.advance_checkpoint(99)
+    store.set_meta("account_currency", "USD")
+
+    rest = ReadOnlyClient(SETTINGS)
+    clock = FakeClock()
+
+    async def noop_sleep(_):
+        await asyncio.sleep(0)
+
+    listener = TransactionListener(
+        ListenerConfig(db_path=tmp_path / "atomic_shrink.sqlite3", group_window=2.0),
+        store,
+        rest,
+        FakeStreamHTTP([]),
+        clock=clock,
+        sleep=noop_sleep,
+    )
+    # Process tx 100 (stays pending in grouper inside 2s window, holding safe_checkpoint at 99).
+    await listener.process(fill(100, trade="50", time=LIVE_TIME), delayed=False)
+    assert store.checkpoint == 99
+
+    # Gap 101-105 authorized, but 103 arrived in listener.buffer!
+    store.open_gap_range(101, 101, "missing")
+    store.authorize_skip_range(101, 105)
+    listener.buffer[103] = fill(103, trade="53", time=LIVE_TIME)
+
+    assert await listener.gap_cleared() is True
+    # Atomically committed: gap shrunk to 101-102 & closed, last_skipped_range recorded,
+    # checkpoint safely held at 99 (below pending tx 100)!
+    assert store.open_gap() is None
+    assert store.checkpoint == 99
+    assert store.get_meta("last_skipped_range") == "101-102 skipped by operator"
+    assert store.is_skipped(101) and store.is_skipped(102)
+    assert not store.is_skipped(103) and not store.is_skipped(104)
+
+    # Simulate crash BEFORE tx 100 or tx 103 flushed, then restart a fresh listener!
+    respx.get(BASE + ACCOUNT + "/summary").mock(
+        return_value=httpx.Response(
+            200, json={"account": {"currency": "USD", "lastTransactionID": "103"}}
+        )
+    )
+    respx.get(BASE + ACCOUNT + "/transactions/idrange").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "transactions": [
+                    fill(100, trade="50", time=LIVE_TIME),
+                    fill(103, trade="53", time=LIVE_TIME),
+                ]
+            },
+        )
+    )
+    respx.get(url__regex=BASE + ACCOUNT + r"/transactions/\d+$").mock(
+        return_value=httpx.Response(404, json={})
+    )
+    restarted = TransactionListener(
+        ListenerConfig(db_path=tmp_path / "atomic_shrink.sqlite3", group_window=0.0),
+        store,
+        rest,
+        FakeStreamHTTP([FakeResponse([])]),
+        clock=clock,
+        sleep=noop_sleep,
+    )
+    with pytest.raises(StreamError):
+        await restarted.connect_once()
+    await restarted.flush_ready()
+    assert store.checkpoint == 103
+    bodies = [m["body"] for m in store.queued_messages()]
+    assert any("Transaction IDs: 100" in b for b in bodies)
+    assert any("Transaction IDs: 103" in b for b in bodies)
+
+    # Also test crash-recovered partially-passed open gap (checkpoint=102, open gap 101-105,
+    # 103 already buffered): must shrink to 101-102 without dropping 103!
+    store2 = store_at(tmp_path / "partial_crash.sqlite3")
+    store2.advance_checkpoint(102)
+    store2.open_gap_range(101, 105, "missing")
+    store2.authorize_skip_range(101, 105)
+    listener2 = TransactionListener(
+        ListenerConfig(db_path=tmp_path / "partial_crash.sqlite3"),
+        store2,
+        rest,
+        FakeStreamHTTP([]),
+        clock=clock,
+        sleep=noop_sleep,
+    )
+    listener2.buffer[103] = fill(103, trade="60", time=LIVE_TIME)
+    assert await listener2.gap_cleared() is True
+    assert store2.open_gap() is None
+    assert 103 in listener2.buffer
+    assert not store2.is_skipped(103)
+    assert store2.get_meta("last_skipped_range") == "101-102 skipped by operator"
+
+    await rest.close()
+    store.close()
+    store2.close()
+
+
+async def test_watermark_equals_skipped_to_and_already_passed_gap_never_hot_loop_summary(tmp_path):
+    """Finding 5 regression: when watermark == skipped_to or a stale open gap is already
+    at/below highest_seen, repeated step() calls must NOT spin in a GET /summary hot loop."""
+    store = store_at(tmp_path / "no_hotloop.sqlite3")
+    store.seed_default_subscription("anda", "c1")
+    store.advance_checkpoint(100)
+    store.set_meta("account_currency", "USD")
+    store.open_gap_range(101, 101, "missing")
+    store.authorize_skip_range(101, 105)
+
+    summary_calls = {"n": 0}
+
+    def summary_handler(request):
+        summary_calls["n"] += 1
+        return httpx.Response(
+            200, json={"account": {"currency": "USD", "lastTransactionID": "105"}}
+        )
+
+    respx.get(BASE + ACCOUNT + "/summary").mock(side_effect=summary_handler)
+
+    rest = ReadOnlyClient(SETTINGS)
+    clock = FakeClock()
+
+    async def noop_sleep(_):
+        await asyncio.sleep(0)
+
+    listener = TransactionListener(
+        ListenerConfig(db_path=tmp_path / "no_hotloop.sqlite3"),
+        store,
+        rest,
+        FakeStreamHTTP([]),
+        clock=clock,
+        sleep=noop_sleep,
+    )
+    for _ in range(5):
+        await listener.step()
+    assert store.open_gap() is None
+    assert store.checkpoint == 105
+    assert summary_calls["n"] == 1  # exactly one /summary call, zero hot loop!
+
+    # Case 2: crash-recovered DB with checkpoint=105 and stale open skipped gap 101-105.
+    store2 = store_at(tmp_path / "stale_passed.sqlite3")
+    store2.advance_checkpoint(105)
+    store2.open_gap_range(101, 105, "missing")
+    store2.authorize_skip_range(101, 105)
+    summary_calls["n"] = 0
+    listener2 = TransactionListener(
+        ListenerConfig(db_path=tmp_path / "stale_passed.sqlite3"),
+        store2,
+        rest,
+        FakeStreamHTTP([]),
+        clock=clock,
+        sleep=noop_sleep,
+    )
+    listener2.needs_replay = False
+    for _ in range(5):
+        await listener2.step()
+    assert store2.open_gap() is None
+    assert summary_calls["n"] == 0  # closed locally without even hitting /summary!
+
+    await rest.close()
+    store.close()
+    store2.close()

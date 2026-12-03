@@ -31,6 +31,7 @@ from .alerts import PriceAlertWatcher
 from .config import ListenerConfig
 from .delivery import OrcaDelivery, deliver_due
 from .events import (
+    FORWARDED,
     MARGIN_CALL_TYPES,
     Group,
     Grouper,
@@ -277,8 +278,8 @@ class TransactionListener:
         if tx_id <= self.highest_seen:
             return  # repeat
         if len(self.buffer) >= self.config.staging_limit:
-            if self.store.open_gap() is not None:
-                return  # held behind a gap anyway; replay re-reads it once resolved
+            if self.store.open_gap() is not None or self.paused:
+                return  # held behind a gap or backpressure; replay re-reads once cleared
             raise StreamOverflow(f"more than {self.config.staging_limit} rows buffered")
         self.buffer[tx_id] = tx
 
@@ -290,26 +291,76 @@ class TransactionListener:
             return
         self.paused = paused
         if paused:
-            self.buffer.clear()  # replayable from the checkpoint
+            # Keep buffer intact so head-of-stream Priority 0 events (margin calls /
+            # closeouts) can still drain via the critical outbox reserve.
             self.store.set_meta("backpressure_since", utcnow())
-            log.warning("outbox_full; pausing transaction processing")
+            log.warning("outbox_full; pausing normal transaction processing")
         else:
             self.store.set_meta("backpressure_since", None)
             self.needs_replay = True
+
+    def _can_drain_while_paused(self, tx: dict) -> bool:
+        """True if `tx` can be processed while normal outbox_room() <= 0: non-forwarded
+        transactions (zero outbox rows), already-sent rows, Priority 0 margin calls /
+        margin closeouts when critical reserve has room, or cancels folding into an
+        existing pending Priority 0 group."""
+        tx_type = tx.get("type")
+        if tx_type not in FORWARDED:
+            return True
+        event = classify(tx, self.orders)
+        if event is None or event.id in self.store.already_sent([event.id]):
+            return True
+        if tx_type in MARGIN_CALL_TYPES or (
+            tx_type == "ORDER_FILL" and tx.get("reason") == "MARKET_ORDER_MARGIN_CLOSEOUT"
+        ):
+            instruments = {event.instrument} if event.instrument else set()
+            recipients = self.store.recipients(event.kinds, instruments)
+            return self._has_room_for(PRIORITY_CRITICAL, len(recipients))
+        if tx_type == "ORDER_CANCEL":
+            cands = self.grouper.candidates(event)
+            if len(cands) == 1 and self._group_priority_and_kind(cands[0])[0] == PRIORITY_CRITICAL:
+                return True
+        return False
+
+    async def drain_critical_buffer(self):
+        """Drain head-of-stream Priority 0 events and non-forwarded transactions while the
+        normal transaction outbox is full, without dropping paused Priority 1 rows."""
+        gap = self.store.open_gap()
+        if gap is not None:
+            if gap["from_id"] == self.highest_seen + 1 and gap["from_id"] in self.buffer:
+                if not self._can_drain_while_paused(self.buffer[gap["from_id"]]):
+                    return
+                self.store.revoke_and_close_gap(gap["from_id"], "recovered from the stream")
+            elif gap["from_id"] <= self.highest_seen + 1:
+                return
+        while (self.highest_seen + 1) in self.buffer:
+            nxt = self.buffer[self.highest_seen + 1]
+            if not self._can_drain_while_paused(nxt):
+                break
+            await self.process(self.buffer.pop(self.highest_seen + 1), delayed=False)
+        for stale in [key for key in self.buffer if key <= self.highest_seen]:
+            del self.buffer[stale]
 
     async def step(self):
         """One unit of in-order work: drain contiguous rows, replay, flush groups."""
         if not self.room():
             self.set_paused(True)
+            await self.drain_critical_buffer()
             await self.flush_ready()
             return
         self.set_paused(False)
         await self.drain_buffer()
         gap = self.store.open_gap()
-        if gap is not None and gap["skip_authorized_ms"] is not None:
-            # Operator authorized skipping this gap: wake replay immediately.
-            self.needs_replay = True
-            self.next_replay_at = 0.0
+        if gap is not None:
+            if gap["from_id"] <= (self.highest_seen or 0) and gap["to_id"] <= (
+                self.highest_seen or 0
+            ):
+                # Already-passed open gap (e.g. crash recovery): close locally, no /summary loop.
+                await self.gap_cleared()
+            elif gap["skip_authorized_ms"] is not None:
+                # Operator authorized skipping this gap: wake replay immediately.
+                self.needs_replay = True
+                self.next_replay_at = 0.0
         behind = (
             self.needs_replay or bool(self.buffer) or self.broker_last > (self.highest_seen or 0)
         )
@@ -337,6 +388,10 @@ class TransactionListener:
             last = int((await self.rest.get("/summary"))["account"]["lastTransactionID"])
             watermark = max(last, self.broker_last)
             self.broker_last = watermark
+            if self.highest_seen >= watermark:
+                gap = self.store.open_gap()
+                if gap is not None and gap["from_id"] <= self.highest_seen:
+                    await self.gap_cleared()
             while self.highest_seen < watermark:
                 if not self.room():
                     self.needs_replay = True
@@ -435,17 +490,50 @@ class TransactionListener:
                 kind="listener",
             )
 
+    def _apply_skip_atomically(self, gap: dict, final_to_id: int, resolution: str) -> bool:
+        """Commit gap close/shrink, `last_skipped_range`, and safe checkpoint in one
+        atomic SQLite transaction, then prune buffer and advance in-memory `highest_seen`."""
+        pending = self.grouper.pending_ids()
+        checkpoint = min(pending) - 1 if pending else final_to_id
+        applied = self.store.apply_skipped_gap(gap["from_id"], final_to_id, resolution, checkpoint)
+        if not applied:
+            return False
+        for stale in [key for key in self.buffer if key <= final_to_id]:
+            del self.buffer[stale]
+        self.highest_seen = max(self.highest_seen, final_to_id)
+        return True
+
     async def gap_cleared(self) -> bool:
         """True when no gap blocks the next ID: recovered from OANDA, or skipped by an
         operator. Never skips on its own."""
         gap = self.store.open_gap()
         if gap is None:
             return True
-        if gap["from_id"] != self.highest_seen + 1:
+        next_id = self.highest_seen + 1
+        if gap["from_id"] > next_id:
             # Opened past the in-memory position (e.g. after a reconnect): replay will
             # re-evaluate the IDs before it.
-            if gap["from_id"] > self.highest_seen + 1:
+            return True
+        if gap["from_id"] < next_id:
+            # Already-passed or partially-passed open gap (e.g. crash recovery).
+            if gap["to_id"] <= self.highest_seen:
+                if gap["skip_authorized_ms"]:
+                    return self._apply_skip_atomically(gap, gap["to_id"], "skipped by operator")
+                self.store.close_gap(gap["from_id"], "already passed")
                 return True
+            if not gap["skip_authorized_ms"]:
+                self.store.close_gap(gap["from_id"], "already passed")
+                return True
+            in_range = sorted(k for k in self.buffer if next_id <= k <= gap["to_id"])
+            if in_range:
+                shrunk_to = in_range[0] - 1
+                return self._apply_skip_atomically(
+                    gap,
+                    shrunk_to,
+                    "skipped by operator (shrunk before buffered transaction)",
+                )
+            return self._apply_skip_atomically(gap, gap["to_id"], "skipped by operator")
+
         if gap["skip_authorized_ms"]:
             in_range = sorted(k for k in self.buffer if gap["from_id"] <= k <= gap["to_id"])
             if in_range:
@@ -454,28 +542,12 @@ class TransactionListener:
                     self.store.revoke_and_close_gap(gap["from_id"], "recovered from the stream")
                     return True
                 shrunk_to = first_buffered - 1
-                for stale in [key for key in self.buffer if key <= shrunk_to]:
-                    del self.buffer[stale]
-                self.highest_seen = shrunk_to
-                self.advance()
-                self.store.close_skipped_gap(
-                    gap["from_id"],
+                return self._apply_skip_atomically(
+                    gap,
                     shrunk_to,
                     "skipped by operator (shrunk before buffered transaction)",
                 )
-                self.store.set_meta(
-                    "last_skipped_range", f"{gap['from_id']}-{shrunk_to} skipped by operator"
-                )
-                return True
-            for stale in [key for key in self.buffer if key <= gap["to_id"]]:
-                del self.buffer[stale]
-            self.highest_seen = gap["to_id"]
-            self.advance()
-            self.store.close_gap(gap["from_id"], "skipped by operator")
-            self.store.set_meta(
-                "last_skipped_range", f"{gap['from_id']}-{gap['to_id']} skipped by operator"
-            )
-            return True
+            return self._apply_skip_atomically(gap, gap["to_id"], "skipped by operator")
         if await self.lookup(gap["from_id"]) is not None:
             self.store.close_gap(gap["from_id"], "recovered")
             return True

@@ -557,3 +557,110 @@ def test_health_exposes_v2_outbox_metrics_and_dedupes_alert_drops(tmp_path):
     code4, _ = check_stale(store, t4)
     assert code4 == 1
     store.close()
+
+
+def test_alert_drops_attention_ages_out_after_24h_unless_saturated(tmp_path):
+    store = store_at(tmp_path / "ageout.sqlite3")
+    store.set_capacity(max_outbox=50, max_alert_outbox=10)
+    for i in range(12):
+        a = store.add_alert("EUR_USD", "above", "1.1")
+        store.trigger_alert(a["id"], "1.2", "1.2", "t", [("anda", "c1")], f"a{i}", "b")
+    drop_time = WEDNESDAY
+    store.set_meta("last_alert_drop_at", drop_time.isoformat().replace("+00:00", "Z"))
+
+    # 1 hour after drop, even after draining alerts -> still needs attention (recent drop).
+    for row in store.queued_messages():
+        store.delivered(row["id"])
+    t_recent = drop_time + timedelta(hours=1)
+    store.set_meta("last_heartbeat_at", (t_recent - timedelta(seconds=5)).isoformat())
+    status_recent = listener_status(store, t_recent)
+    assert status_recent["needs_attention"] is True
+    assert any(c["condition"] == "alert_drops" for c in status_recent["attention"])
+    assert check_stale(store, t_recent)[0] == 0
+    assert check_stale(store, t_recent)[0] == 1
+
+    # 25 hours after drop with healthy outbox (< cap) -> clears cleanly!
+    t_aged = drop_time + timedelta(hours=25)
+    store.set_meta("last_heartbeat_at", (t_aged - timedelta(seconds=5)).isoformat())
+    status_aged = listener_status(store, t_aged)
+    assert status_aged["needs_attention"] is False
+    assert status_aged["dropped_alert_messages"] == 2
+    code, msg = check_stale(store, t_aged)
+    assert code == 1 and "ok (all checks pass)" in msg
+
+    # 25 hours after drop BUT alert outbox saturated again -> surfaces alert_drops!
+    for i in range(10):
+        a = store.add_alert("EUR_USD", "above", "1.1")
+        store.trigger_alert(a["id"], "1.2", "1.2", "t", [("anda", "c1")], f"sat-{i}", "b")
+    store.set_meta("last_alert_drop_at", drop_time.isoformat().replace("+00:00", "Z"))
+    store.db.execute("UPDATE outbox SET created_ms = ?", (int(t_aged.timestamp() * 1000),))
+    status_sat = listener_status(store, t_aged)
+    assert status_sat["needs_attention"] is True
+    assert any(c["condition"] == "alert_drops" for c in status_sat["attention"])
+    store.close()
+
+
+def test_listener_status_is_strictly_readonly_and_does_not_expire_overdue_alerts(tmp_path):
+    store = store_at(tmp_path / "ro_status.sqlite3")
+    store.set_meta("last_heartbeat_at", (WEDNESDAY - timedelta(seconds=5)).isoformat())
+    alert = store.add_alert(
+        "EUR_USD", "above", "1.1000", expires_at=datetime.now(UTC) + timedelta(hours=1)
+    )
+    past_ms = int((WEDNESDAY - timedelta(minutes=30)).timestamp() * 1000)
+    store.db.execute("UPDATE alerts SET expires_ms = ? WHERE id = ?", (past_ms, alert["id"]))
+
+    status = listener_status(store, WEDNESDAY)
+    assert status["active_alerts"] == 1
+    # Alert must remain active in SQLite so PriceAlertWatcher can backfill it first!
+    assert store.get_alert(alert["id"])["status"] == "active"
+    store.close()
+
+
+def test_pricing_backfill_error_surfaces_attention_and_clears_on_recovery(tmp_path):
+    store = store_at(tmp_path / "bf_health.sqlite3")
+    store.set_meta("last_heartbeat_at", (WEDNESDAY - timedelta(seconds=5)).isoformat())
+    store.set_meta("pricing_backfill_error", "EUR_USD: HTTP 500")
+
+    status = listener_status(store, WEDNESDAY)
+    assert status["needs_attention"] is True
+    assert any(
+        c["condition"] == "pricing_backfill" and "EUR_USD: HTTP 500" in c["detail"]
+        for c in status["attention"]
+    )
+    code1, msg1 = check_stale(store, WEDNESDAY)
+    assert code1 == 0 and "pricing_backfill" in msg1
+    assert check_stale(store, WEDNESDAY)[0] == 1  # deduplicated
+
+    # Once backfill succeeds and clears pricing_backfill_error, attention clears cleanly.
+    store.set_meta("pricing_backfill_error", None)
+    assert listener_status(store, WEDNESDAY)["needs_attention"] is False
+    code_ok, msg_ok = check_stale(store, WEDNESDAY)
+    assert code_ok == 1 and "ok (all checks pass)" in msg_ok
+    store.close()
+
+
+def test_cli_migrate_checks_account_binding_even_when_oanda_env_unset(
+    tmp_path, monkeypatch, capsys
+):
+    path = tmp_path / "v1_bind.sqlite3"
+    create_v1_db(path)
+    monkeypatch.setenv("OANDA_LISTENER_DB", str(path))
+    monkeypatch.delenv("OANDA_ENV", raising=False)
+    monkeypatch.setenv("OANDA_ACCOUNT_ID", "wrong-account")
+
+    with pytest.raises(SystemExit) as bad:
+        cli.main(["migrate"])
+    assert bad.value.code == 2
+    assert "BindingMismatch" in capsys.readouterr().err
+
+    # Verify v1 DB was NOT mutated on mismatch.
+    db = sqlite3.connect(path)
+    assert db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "1"
+    db.close()
+
+    # Matching OANDA_ACCOUNT_ID with OANDA_ENV unset succeeds.
+    monkeypatch.setenv("OANDA_ACCOUNT_ID", "test-account")
+    with pytest.raises(SystemExit) as ok:
+        cli.main(["migrate"])
+    assert ok.value.code == 0
+    assert "from schema 1 to schema 2" in capsys.readouterr().out

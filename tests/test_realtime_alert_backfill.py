@@ -113,7 +113,7 @@ async def test_sleep_backfill_fires_before_expiry_and_formats_delayed_message(tm
     assert requests[0]["price"] == "BA"
     assert "count" not in requests[0]
     assert requests[0]["from"] == iso(last_hb)
-    assert requests[0]["to"] == iso(wake)
+    assert "to" not in requests[0]  # final live-edge chunk omits `to` to avoid clock-skew 400
 
     # Alert triggered atomically with delayed=1 and 10:30 candle values.
     row = store.get_alert(alert["id"])
@@ -266,7 +266,7 @@ async def test_backfill_chunks_4000_minute_slices_and_caps_lookback(tmp_path):
         assert "count" not in request.url.params
         assert request.url.params["granularity"] == "M1"
         assert request.url.params["price"] == "BA"
-        slices.append((request.url.params["from"], request.url.params["to"]))
+        slices.append((request.url.params["from"], request.url.params.get("to")))
         return httpx.Response(200, json={"candles": []})
 
     respx.get(BASE + "/v3/instruments/EUR_USD/candles").mock(side_effect=handler)
@@ -279,7 +279,8 @@ async def test_backfill_chunks_4000_minute_slices_and_caps_lookback(tmp_path):
         iso(capped_start + timedelta(minutes=4000)),
         iso(capped_start + timedelta(minutes=8000)),
     )
-    assert slices[2] == (iso(capped_start + timedelta(minutes=8000)), iso(wake))
+    # Final live-edge chunk omits `to` (None) while intermediate chunks keep `to`.
+    assert slices[2] == (iso(capped_start + timedelta(minutes=8000)), None)
     await rest.close()
     store.close()
 
@@ -454,5 +455,108 @@ async def test_backfill_runs_before_pricing_stream_opens(tmp_path):
     await asyncio.wait_for(connected.wait(), 2)
     assert events_order == ["candles_backfill", "stream_opened"]
     await watcher.stop_stream()
+    await rest.close()
+    store.close()
+
+
+async def test_in_stream_jump_does_not_erase_earlier_failed_backfill_window(tmp_path):
+    created = datetime(2026, 1, 1, 9, 0, 0, tzinfo=UTC)
+    last_hb = datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)
+    wake = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+    watcher, store, rest, _http, _clock = make_watcher(
+        tmp_path,
+        now_dt=wake,
+        responses=[
+            FakeResponse(
+                [
+                    {"type": "HEARTBEAT", "time": "2026-01-01T12:00:05Z"},
+                    # In-stream time jump > 60s after earlier startup backfill failed!
+                    {"type": "HEARTBEAT", "time": "2026-01-01T12:05:05Z"},
+                ]
+            )
+        ],
+    )
+    alert = store.add_alert("EUR_USD", "above", "1.1000")
+    store.db.execute("UPDATE alerts SET created_at = ? WHERE id = ?", (iso(created), alert["id"]))
+    store.set_meta("pricing_last_seen", json.dumps({"EUR_USD": iso(last_hb)}))
+
+    state = {"fail": True, "windows": []}
+
+    def candles_handler(request):
+        state["windows"].append((request.url.params["from"], request.url.params.get("to")))
+        if state["fail"]:
+            return httpx.Response(500, json={})
+        return httpx.Response(
+            200,
+            json={
+                "candles": [
+                    # Crossing occurred during the earlier failed startup window (10:30)!
+                    m1_candle(
+                        "2026-01-01T10:30:00Z",
+                        bid_h="1.1015",
+                        bid_l="1.0990",
+                        ask_h="1.1017",
+                        ask_l="1.0992",
+                    )
+                ]
+            },
+        )
+
+    respx.get(BASE + "/v3/instruments/EUR_USD/candles").mock(side_effect=candles_handler)
+
+    # 1. Startup backfill fails -> last_seen stays at 10:00:00Z.
+    assert await watcher.backfill_instrument("EUR_USD") == []
+    assert "EUR_USD" in watcher.failed_backfill_instruments
+    assert json.loads(store.get_meta("pricing_last_seen"))["EUR_USD"] == iso(last_hb)
+
+    # 2. OANDA recovers; stream sees 12:00:05Z then jumps to 12:05:05Z.
+    # Backfill MUST clamp window_start back to 10:00:00Z (not 12:00:05Z!) and catch 10:30!
+    state["fail"] = False
+    state["windows"].clear()
+    watcher.refresh(expire=False)
+    with pytest.raises(StreamError):
+        await watcher.connect_once(("EUR_USD",))
+
+    assert state["windows"] == [("2026-01-01T10:00:00Z", "2026-01-01T12:05:05Z")]
+    row = store.get_alert(alert["id"])
+    assert row["status"] == "triggered" and row["delayed"] == 1
+    assert row["trigger_time"] == "2026-01-01T10:30:00Z"
+    assert store.get_meta("pricing_backfill_error") is None
+    assert json.loads(store.get_meta("pricing_last_seen"))["EUR_USD"] == "2026-01-01T12:05:05Z"
+    await rest.close()
+    store.close()
+
+
+async def test_live_edge_chunk_omits_to_while_explicit_end_override_keeps_to(tmp_path):
+    created = datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)
+    wake = datetime(2026, 1, 1, 11, 0, 0, tzinfo=UTC)
+    watcher, store, rest, _http, _clock = make_watcher(tmp_path, now_dt=wake)
+    a = store.add_alert("EUR_USD", "above", "2.0000")
+    store.db.execute("UPDATE alerts SET created_at = ? WHERE id = ?", (iso(created), a["id"]))
+
+    captured = []
+
+    def handler(request):
+        captured.append(dict(request.url.params))
+        return httpx.Response(200, json={"candles": []})
+
+    respx.get(BASE + "/v3/instruments/EUR_USD/candles").mock(side_effect=handler)
+
+    # Live-edge backfill (end_override=None): omits `to` and `count`.
+    await watcher.backfill_instrument("EUR_USD")
+    assert len(captured) == 1
+    assert captured[0]["from"] == iso(created)
+    assert "to" not in captured[0] and "count" not in captured[0]
+
+    # Explicit end_override backfill (in-stream jump): keeps `to`.
+    captured.clear()
+    end_explicit = datetime(2026, 1, 1, 11, 5, 0, tzinfo=UTC)
+    await watcher.backfill_instrument(
+        "EUR_USD", start_override=wake, end_override=end_explicit
+    )
+    assert len(captured) == 1
+    assert captured[0]["from"] == iso(wake)
+    assert captured[0]["to"] == iso(end_explicit)
     await rest.close()
     store.close()
