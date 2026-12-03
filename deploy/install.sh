@@ -8,7 +8,7 @@
 #   $OANDA_MCP_HOME/releases/<sha>/src     exported source at that commit (git archive)
 #   $OANDA_MCP_HOME/releases/<sha>/venv    its own virtualenv (non-editable install)
 #   $OANDA_MCP_HOME/current -> releases/<sha>   switched only after a successful install
-#   $OANDA_MCP_HOME/bin/                   launchers (launch-listener, launch-mcp, check-stale)
+#   $OANDA_MCP_HOME/bin/                   launchers (launch-listener, launch-mcp, check-stale, skip-gap)
 #   $OANDA_MCP_HOME/listener.sqlite3       listener state (created by the listener)
 #
 # OANDA_MCP_HOME must resolve (symlinks followed) to ~/.local/share/oanda-mcp or a
@@ -68,6 +68,7 @@ release="$home_dir/releases/$sha"
 # Every path this script writes through must not be a link planted inside the tree.
 for target in "$home_dir" "$home_dir/releases" "$release" "$home_dir/bin" \
     "$home_dir/bin/launch-listener" "$home_dir/bin/launch-mcp" "$home_dir/bin/check-stale" \
+    "$home_dir/bin/skip-gap" \
     "$home_dir/cache" "$home_dir/cache/uv" "$home_dir/cache/pip" "$home_dir/python" \
     "$home_dir/INSTALLED_COMMIT" "$home_dir/INSTALLED_COMMIT.tmp"; do
     if [ -L "$target" ]; then refuse "$target is a symlink; refusing to write through it"; fi
@@ -112,7 +113,7 @@ if [ ! -x "$release/venv/bin/oanda-listener" ]; then
     trap - EXIT
 fi
 
-for launcher in launch-listener launch-mcp check-stale; do
+for launcher in launch-listener launch-mcp check-stale skip-gap; do
     install -m 0700 "$release/src/deploy/bin/$launcher" "$home_dir/bin/$launcher"
 done
 
@@ -126,4 +127,5 @@ echo "Installed oanda-mcp $sha"
 echo "  listener: $home_dir/bin/launch-listener"
 echo "  MCP:      $home_dir/bin/launch-mcp"
 echo "  precheck: $home_dir/bin/check-stale"
+echo "  skip-gap: $home_dir/bin/skip-gap"
 echo "Nothing was loaded into launchd. See docs/DEPLOY.md for go-live steps."

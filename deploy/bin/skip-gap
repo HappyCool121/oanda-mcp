@@ -1,0 +1,21 @@
+#!/bin/sh
+# Operator wrapper for `oanda-listener skip-gap` (stable install). Reads practice
+# credentials from ~/.config/oanda-mcp/practice.env for read-only range verification.
+set -eu
+home_dir="${OANDA_MCP_HOME:-$HOME/.local/share/oanda-mcp}"
+credentials="${OANDA_CREDENTIALS_FILE:-$HOME/.config/oanda-mcp/practice.env}"
+if [ ! -r "$credentials" ]; then
+    echo "Missing practice credentials file: $credentials" >&2
+    exit 78
+fi
+set -a
+. "$credentials"
+set +a
+: "${OANDA_API_TOKEN:?Missing OANDA_API_TOKEN}"
+: "${OANDA_ACCOUNT_ID:?Missing OANDA_ACCOUNT_ID}"
+unset OANDA_ALLOW_LIVE
+export OANDA_ENV=practice
+# Read-only verification only; also disables writes in shared code paths.
+export OANDA_TRADING_DISABLED=1
+export OANDA_LISTENER_DB="${OANDA_LISTENER_DB:-$home_dir/listener.sqlite3}"
+exec "$home_dir/current/venv/bin/oanda-listener" skip-gap "$@"
