@@ -72,6 +72,11 @@ def test_default_summary_window_rollover_and_weekend(
     assert (start, end, kind) == (expected_start, expected_end, expected_kind)
 
 
+def test_default_summary_window_rejects_naive_datetime():
+    with pytest.raises(SafetyError, match="timezone-aware"):
+        default_summary_window(datetime(2026, 1, 14, 6, 0), "America/New_York", 17)
+
+
 async def test_get_daily_summary_full_aggregation_sanitization_and_headroom(broker):
     # Wed 14:00 SGT = 06:00 UTC (current session since Tue 22:00 UTC).
     now = datetime(2026, 1, 14, 6, 0, tzinfo=UTC)
@@ -120,7 +125,8 @@ async def test_get_daily_summary_full_aggregation_sanitization_and_headroom(brok
             "orderID": "100",
             "pl": "0.0000",
             "financing": "0.0000",
-            "commission": "-0.5000",
+            # OANDA v20 represents charged fees as positive quantities that reduce balance.
+            "commission": "0.5000",
             "guaranteedExecutionFee": "0.0000",
             "tradeOpened": {"tradeID": "10"},
             "accountBalance": "10000.00",
@@ -139,7 +145,7 @@ async def test_get_daily_summary_full_aggregation_sanitization_and_headroom(brok
             "pl": "25.5000",
             "financing": "-0.5000",
             "commission": "0.0000",
-            "guaranteedExecutionFee": "-1.0000",
+            "guaranteedExecutionFee": "1.0000",
             "tradesClosed": [{"tradeID": "9"}],
             "accountBalance": "10024.00",
             "accountID": "secret-account-id",
@@ -209,15 +215,15 @@ async def test_get_daily_summary_full_aggregation_sanitization_and_headroom(brok
         # Exact Decimal stringified realized totals:
         # trading_pl = 0 + 25.5 - 40.0 = -14.5000
         # financing = -0.5 + -1.5 = -2.0000
-        # commission = -0.5000
-        # gfee = -1.0000
+        # commission = 0.5000 (positive fee charged)
+        # gfee = 1.0000 (positive fee charged)
         # dividend = 2.0000
-        # net_realized_pl = -16.0000
+        # net_realized_pl = -14.5 + -2.0 + 2.0 - 0.5 - 1.0 = -16.0000
         realized = summary["realized"]
         assert Decimal(realized["trading_pl"]) == Decimal("-14.5")
         assert Decimal(realized["financing"]) == Decimal("-2.0")
-        assert Decimal(realized["commission"]) == Decimal("-0.5")
-        assert Decimal(realized["guaranteed_execution_fee"]) == Decimal("-1.0")
+        assert Decimal(realized["commission"]) == Decimal("0.5")
+        assert Decimal(realized["guaranteed_execution_fee"]) == Decimal("1.0")
         assert Decimal(realized["dividend_adjustment"]) == Decimal("2.0")
         assert Decimal(realized["net_realized_pl"]) == Decimal("-16.0")
         assert realized["fill_count"] == 3

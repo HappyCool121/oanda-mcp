@@ -58,6 +58,8 @@ async def test_real_stdio_starts_and_lists_all_tools():
                 hist_schema = by_name["get_trade_history"].inputSchema
                 for field in ("start", "end"):
                     assert field in hist_schema["properties"]
+                hist_desc = by_name["get_trade_history"].description
+                assert "closeTime" in hist_desc and "truncated" in hist_desc
                 sub_desc = by_name["subscribe_events"].description
                 assert "MARGIN_CALL_ENTER/EXTEND/EXIT" in sub_desc
                 assert "MARKET_ORDER_MARGIN_CLOSEOUT" in sub_desc

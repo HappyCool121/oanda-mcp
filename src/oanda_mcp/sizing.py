@@ -21,7 +21,7 @@ def conversion(quote: dict, spec: InstrumentSpec, account: dict, field: str):
     if currency == account["currency"].upper():
         return Decimal(1)
     for item in quote["home_conversions"]:
-        if item.get("currency", "").upper() == currency:
+        if (item.get("currency") or "").upper() == currency:
             factor = dec(item[field])
             if factor > 0:
                 return factor

@@ -62,12 +62,12 @@ def create_server(settings: Settings | None = None, store_path=None):
             "(1) Prefer relative (distance/risk_reward) exits on market orders unless the owner "
             "specified fixed prices. "
             "(2) Create an Orca Item containing preview_table plus a fenced JSON block holding "
-            "canonical_intent, reference_price, and default_max_drift_pips, and set "
-            "--status needs-you with Approve and Reject buttons. "
+            "canonical_intent, reference_price, and default_max_drift_pips "
+            "(from approval_context), and set --status needs-you with Approve and Reject buttons. "
             "(3) On Approve: verify the item is not already done/canceled, call "
             "prepare_order(intent=canonical_intent, reference_price=reference_price, "
-            'max_drift_pips=max_drift_pips, approval_item_id="orca-item-<id>"), and immediately '
-            "call place_order(confirmation_token=...); if re-prepare fails "
+            'max_drift_pips=default_max_drift_pips, approval_item_id="orca-item-<id>"), and '
+            "immediately call place_order(confirmation_token=...); if re-prepare fails "
             "(drift/guardrail/margin), place nothing and re-ask on the item."
         ),
     )
@@ -140,7 +140,8 @@ def create_server(settings: Settings | None = None, store_path=None):
         end: str | None = None,
     ) -> dict:
         """Closed trades, newest first, with realized P&L; optional instrument and start/end
-        ISO timestamp filters; count 1-500."""
+        ISO timestamps filtering by closeTime (scans up to 10 pages of 500 closed trades and
+        sets truncated=true if older pages remain); count 1-500."""
         name = (await service.instruments.resolve(instrument))[0].name if instrument else None
         return clean(await history.get_trade_history(service.client, name, count, start, end))
 

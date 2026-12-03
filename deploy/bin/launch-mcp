@@ -4,18 +4,33 @@
 set -eu
 home_dir="${OANDA_MCP_HOME:-$HOME/.local/share/oanda-mcp}"
 credentials="${OANDA_CREDENTIALS_FILE:-$HOME/.config/oanda-mcp/practice.env}"
-guardrails="${OANDA_CONFIG_FILE:-$HOME/.config/oanda-mcp/guardrails.env}"
+caller_disabled="${OANDA_TRADING_DISABLED:-1}"
+if [ -n "${OANDA_CONFIG_FILE:-}" ]; then
+    guardrails="$OANDA_CONFIG_FILE"
+    guardrails_required=1
+else
+    guardrails="$HOME/.config/oanda-mcp/guardrails.env"
+    guardrails_required=0
+fi
 if [ ! -r "$credentials" ]; then
     echo "Missing practice credentials file: $credentials" >&2
     exit 1
 fi
-if [ -e "$guardrails" ] && [ ! -r "$guardrails" ]; then
+if [ "$guardrails_required" = 1 ]; then
+    if [ ! -f "$guardrails" ] || [ ! -r "$guardrails" ]; then
+        echo "Missing or unreadable OANDA_CONFIG_FILE: $guardrails" >&2
+        exit 1
+    fi
+elif [ -L "$guardrails" ] && [ ! -r "$guardrails" ]; then
+    echo "Dangling or unreadable guardrails symlink: $guardrails" >&2
+    exit 1
+elif [ -e "$guardrails" ] && { [ ! -f "$guardrails" ] || [ ! -r "$guardrails" ]; }; then
     echo "Unreadable guardrails config file: $guardrails" >&2
     exit 1
 fi
 set -a
 . "$credentials"
-if [ -r "$guardrails" ]; then
+if [ -f "$guardrails" ] && [ -r "$guardrails" ]; then
     . "$guardrails"
 fi
 set +a
@@ -23,7 +38,12 @@ set +a
 : "${OANDA_ACCOUNT_ID:?Missing OANDA_ACCOUNT_ID}"
 unset OANDA_ALLOW_LIVE
 export OANDA_ENV=practice
-export OANDA_TRADING_DISABLED="${OANDA_TRADING_DISABLED:-1}"
+# guardrails.env can only disable trading (0 -> 1), never enable it for a read-only caller.
+if [ "$caller_disabled" != "0" ]; then
+    export OANDA_TRADING_DISABLED=1
+else
+    export OANDA_TRADING_DISABLED="${OANDA_TRADING_DISABLED:-1}"
+fi
 # Same database as the listener, so subscribe/alert/status tools see its state.
 export OANDA_LISTENER_DB="${OANDA_LISTENER_DB:-$home_dir/listener.sqlite3}"
 exec "$home_dir/current/venv/bin/oanda-mcp"

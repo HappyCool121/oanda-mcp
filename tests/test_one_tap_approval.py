@@ -10,7 +10,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from oanda_mcp.client import UnknownMutation
+from oanda_mcp.client import BrokerError, UnknownMutation
 from oanda_mcp.models import OrderIntent
 from oanda_mcp.safety import SafetyError
 from oanda_mcp.server import create_server
@@ -173,14 +173,25 @@ async def test_reprepare_drift_check_within_and_exceeding_limits(broker, intent_
         {"reference_price": "NaN"},
         {"max_drift_pips": "-1"},
         {"max_drift_pips": "NaN"},
+        {"max_drift_pips": "5"},  # requires reference_price
         {"approval_item_id": ""},
         {"approval_item_id": "   "},
         {"approval_item_id": "bad\nitem"},
     ],
 )
 async def test_prepare_rejects_malformed_approval_arguments(broker, intent_data, kwargs):
+    tokens_before = len(broker.service.orders.tokens)
     with pytest.raises(SafetyError):
         await broker.service.orders.prepare(OrderIntent(**intent_data), **kwargs)
+    assert len(broker.service.orders.tokens) == tokens_before
+
+
+async def test_max_drift_pips_without_reference_price_rejected(broker, intent_data):
+    with pytest.raises(SafetyError, match="max_drift_pips requires reference_price"):
+        await broker.service.orders.prepare(
+            OrderIntent(**intent_data), max_drift_pips=Decimal("5")
+        )
+    assert not broker.service.orders.tokens
 
 
 async def test_approval_item_id_blocks_duplicate_and_concurrent_execution(broker, intent_data):
@@ -217,12 +228,70 @@ async def test_approval_item_id_still_recorded_on_ambiguous_timeout(broker, inte
         await orders.prepare(OrderIntent(**intent_data), approval_item_id="orca-item-99")
 
 
+async def test_approval_item_id_still_recorded_on_cancelled_post(broker, intent_data):
+    orders = broker.service.orders
+    prepared = await orders.prepare(OrderIntent(**intent_data), approval_item_id="orca-item-100")
+
+    async def cancel_post(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    broker.post_route.mock(side_effect=cancel_post)
+    with pytest.raises(asyncio.CancelledError):
+        await orders.place(prepared["confirmation_token"])
+    assert "orca-item-100" in orders.placed_approval_ids
+    assert orders.recent
+    with pytest.raises(SafetyError, match="orca-item-100"):
+        await orders.prepare(OrderIntent(**intent_data), approval_item_id="orca-item-100")
+
+
+async def test_approval_item_id_not_burned_on_safety_error_or_definite_4xx(
+    broker, intent_data, monkeypatch
+):
+    orders = broker.service.orders
+
+    # (a) Pre-POST SafetyError (kill switch engaged mid-preflight) does NOT burn approval_item_id.
+    prep_kill = await orders.prepare(OrderIntent(**intent_data), approval_item_id="orca-item-55")
+    orig_duplicate = orders.duplicate
+
+    async def flip_kill_switch(*args, **kwargs):
+        res = await orig_duplicate(*args, **kwargs)
+        monkeypatch.setenv("OANDA_TRADING_DISABLED", "1")
+        return res
+
+    orders.duplicate = flip_kill_switch
+    try:
+        with pytest.raises(SafetyError, match="disabled"):
+            await orders.place(prep_kill["confirmation_token"])
+    finally:
+        orders.duplicate = orig_duplicate
+        monkeypatch.delenv("OANDA_TRADING_DISABLED", raising=False)
+    assert "orca-item-55" not in orders.placed_approval_ids
+    assert not broker.posted
+
+    # (b) Definite non-ambiguous 4xx BrokerError (HTTP 403) does NOT burn approval_item_id.
+    prep_4xx = await orders.prepare(OrderIntent(**intent_data), approval_item_id="orca-item-55")
+    orig_side_effect = broker.post_route.side_effect
+    broker.post_route.mock(return_value=httpx.Response(403, json={"errorMessage": "forbidden"}))
+    with pytest.raises(BrokerError, match="403"):
+        await orders.place(prep_4xx["confirmation_token"])
+    assert "orca-item-55" not in orders.placed_approval_ids
+    assert not orders.recent
+
+    # Retry with the same approval_item_id now succeeds!
+    broker.post_route.mock(side_effect=orig_side_effect)
+    prep_ok = await orders.prepare(OrderIntent(**intent_data), approval_item_id="orca-item-55")
+    placed = await orders.place(prep_ok["confirmation_token"])
+    assert placed["status"] == "filled"
+    assert "orca-item-55" in orders.placed_approval_ids
+
+
 async def test_mcp_one_tap_approval_end_to_end_and_instructions(broker, intent_data):
     app = create_server(broker.service.client.settings)
     for phrase in (
         "canonical_intent",
         "reference_price",
         "default_max_drift_pips",
+        "max_drift_pips=default_max_drift_pips",
         "needs-you",
         "approval_item_id",
         "place_order",
@@ -238,6 +307,7 @@ async def test_mcp_one_tap_approval_end_to_end_and_instructions(broker, intent_d
         assert first["approval_context"]["reference_price"] == "1.10000"
         assert "orca-item-" in first["confirmation_required"]
         assert "needs-you" in first["confirmation_required"]
+        assert "max_drift_pips=default_max_drift_pips" in first["confirmation_required"]
         assert not broker.posted
 
         # 2. Simulate Approve tap with minor +3 pip move: re-prepare + immediate place_order.

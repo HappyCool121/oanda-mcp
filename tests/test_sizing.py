@@ -19,7 +19,10 @@ async def test_risk_sizing_math_and_rr(broker, intent_data):
 
 async def test_non_account_quote_conversion_and_rounding(broker, intent_data):
     broker.account["currency"] = "EUR"
-    broker.conversions = [{"currency": "USD", "accountLoss": "0.9", "positionValue": "0.91"}]
+    broker.conversions = [
+        {"currency": None, "accountLoss": "99", "positionValue": "99"},
+        {"currency": "USD", "accountLoss": "0.9", "positionValue": "0.91"},
+    ]
     intent_data["size"] = {"kind": "risk", "risk_amount": "1", "currency": "EUR"}
     result = await broker.service.orders.prepare(OrderIntent(**intent_data))
     assert result["preview"]["quantity"] == Decimal("854")

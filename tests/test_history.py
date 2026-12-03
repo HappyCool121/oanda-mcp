@@ -153,7 +153,7 @@ async def test_mcp_tools_registered_and_read_only(broker):
     for name in ("get_transactions", "get_trade_history"):
         assert tools[name].annotations.readOnlyHint is True
     content = await app.call_tool("get_trade_history", {"instrument": "EUR_USD"})
-    assert json.loads(content[0].text) == {"trades": [], "count": 0}
+    assert json.loads(content[0].text) == {"trades": [], "count": 0, "truncated": False}
     assert not broker.posted
     assert all(call.request.method == "GET" for call in respx.calls)
 
@@ -254,6 +254,39 @@ async def test_trade_history_pages_before_id_when_filtering(client):
     )
     assert calls == [None, "501"]
     assert [t["trade_id"] for t in result["trades"]] == ["499"]
+    assert result["truncated"] is False
+
+
+async def test_trade_history_sets_truncated_when_scan_cap_reached(client):
+    page_counter = {"n": 0}
+
+    def handler(request):
+        idx = page_counter["n"]
+        page_counter["n"] += 1
+        base_id = 10000 - idx * 500
+        batch = [
+            {
+                "id": str(base_id - i),
+                "instrument": "EUR_USD",
+                "initialUnits": "10",
+                "price": "1.10",
+                "averageClosePrice": "1.10",
+                "realizedPL": "0",
+                "openTime": "2026-01-10T00:00:00Z",
+                "closeTime": "2026-01-10T12:00:00Z",
+            }
+            for i in range(500)
+        ]
+        return httpx.Response(200, json={"trades": batch})
+
+    respx.get(BASE + ACCOUNT + "/trades").mock(side_effect=handler)
+    result = await history.get_trade_history(
+        client, start="2026-01-01T00:00:00Z", end="2026-01-02T00:00:00Z"
+    )
+    assert page_counter["n"] == history.MAX_TRADE_HISTORY_PAGES
+    assert result["trades"] == []
+    assert result["count"] == 0
+    assert result["truncated"] is True
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
-from .client import RECONCILE, OANDAClient, UnknownMutation
+from .client import RECONCILE, BrokerError, OANDAClient, UnknownMutation
 from .instruments import Instruments
 from .models import Absolute, OrderIntent, Size
 from .outcomes import execution_result
@@ -25,12 +25,13 @@ ENTRY_ORDER_TYPES = frozenset({"LIMIT", "STOP", "MARKET_IF_TOUCHED"})
 CONFIRMATION_REQUIRED = (
     "Show the preview table and obtain explicit user approval before place_order. "
     "For Orca one-tap approval: create an Orca Item with preview_table plus a fenced JSON "
-    "block containing canonical_intent, reference_price, and default_max_drift_pips, and "
-    "set --status needs-you with Approve and Reject buttons. On Approve, verify the item "
-    "is not already done/canceled, call prepare_order(intent=canonical_intent, "
-    "reference_price=reference_price, max_drift_pips=max_drift_pips, "
-    'approval_item_id="orca-item-<id>") and immediately call place_order(confirmation_token=...); '
-    "if re-prepare fails (drift, guardrail, or margin), place nothing and re-ask on the item."
+    "block containing canonical_intent, reference_price, and default_max_drift_pips "
+    "(from approval_context), and set --status needs-you with Approve and Reject buttons. "
+    "On Approve, verify the item is not already done/canceled, call "
+    "prepare_order(intent=canonical_intent, reference_price=reference_price, "
+    'max_drift_pips=default_max_drift_pips, approval_item_id="orca-item-<id>") and '
+    "immediately call place_order(confirmation_token=...); if re-prepare fails "
+    "(drift, guardrail, or margin), place nothing and re-ask on the item."
 )
 
 
@@ -460,6 +461,8 @@ class Orders:
         reference_price: Decimal | None = None,
         max_drift_pips: Decimal | None = None,
     ):
+        if max_drift_pips is not None and reference_price is None:
+            raise SafetyError("max_drift_pips requires reference_price")
         spec, alias_note = await self.instruments.resolve(intent.instrument)
         quote = await price(self.client, spec, self.clock())
         require_fresh(quote)
@@ -617,6 +620,8 @@ class Orders:
         # Preparation is read-only even with the kill switch engaged.
         ref_price = _validate_reference_price(reference_price)
         max_drift = _validate_max_drift_pips(max_drift_pips)
+        if max_drift is not None and ref_price is None:
+            raise SafetyError("max_drift_pips requires reference_price")
         item_id = _validate_approval_item_id(approval_item_id)
         if item_id and item_id in self.placed_approval_ids:
             raise SafetyError(
@@ -738,6 +743,9 @@ class Orders:
                 raise SafetyError("Expired confirmation token during revalidation; prepare again")
             require_fresh(quote, self.clock(), self.settings.stale_data_seconds)
             require_valid_expiry(order, self.clock())
+            mutation_allowed(self.settings)
+            scope = ("entry", spec.name)
+            self.require_resolved(scope)
             # Reserve before POST: a timeout is ambiguous, not permission to resubmit.
             key = self.fingerprint(preview["instrument"], preview["direction"], preview["entry"])
             self.recent[key] = self.clock() + timedelta(
@@ -745,11 +753,18 @@ class Orders:
             )
             if prepared.approval_item_id:
                 self.placed_approval_ids.add(prepared.approval_item_id)
-            scope = ("entry", spec.name)
-            async with self.write_guard(scope):
-                raw = await self.client.mutate("POST", "/orders", payload)
-                result = execution_result(raw, order)
-                self.record_outcome(scope, result)
+            try:
+                async with self.write_guard(scope):
+                    raw = await self.client.mutate("POST", "/orders", payload)
+                    result = execution_result(raw, order)
+                    self.record_outcome(scope, result)
+            except UnknownMutation:
+                raise
+            except (SafetyError, BrokerError):
+                self.recent.pop(key, None)
+                if prepared.approval_item_id:
+                    self.placed_approval_ids.discard(prepared.approval_item_id)
+                raise
             return result
 
 

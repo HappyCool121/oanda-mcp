@@ -182,13 +182,14 @@ async def get_trade_history(
             params["instrument"] = instrument_name
         raw = await client.get("/trades", **params)
         trades = [_format_trade(item) for item in raw.get("trades") or []]
-        return {"trades": trades, "count": len(trades)}
+        return {"trades": trades, "count": len(trades), "truncated": False}
 
     page_size = 500
     before_id = None
     trades: list[dict] = []
     seen_ids: set[str] = set()
-    for _ in range(MAX_TRADE_HISTORY_PAGES):
+    truncated = False
+    for page_idx in range(MAX_TRADE_HISTORY_PAGES):
         params = {"state": "CLOSED", "count": page_size}
         if instrument_name:
             params["instrument"] = instrument_name
@@ -218,11 +219,22 @@ async def get_trade_history(
                 continue
             trades.append(_format_trade(item))
             if len(trades) >= target_count:
-                return {"trades": trades[:target_count], "count": target_count}
+                return {
+                    "trades": trades[:target_count],
+                    "count": target_count,
+                    "truncated": False,
+                }
         if len(batch) < page_size or not numeric_ids:
             break
         oldest = min(numeric_ids)
         if before_id is not None and oldest >= int(before_id):
             break
+        if page_idx == MAX_TRADE_HISTORY_PAGES - 1:
+            truncated = True
+            break
         before_id = str(oldest)
-    return {"trades": trades[:target_count], "count": len(trades[:target_count])}
+    return {
+        "trades": trades[:target_count],
+        "count": len(trades[:target_count]),
+        "truncated": truncated,
+    }

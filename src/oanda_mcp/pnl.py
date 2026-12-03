@@ -76,6 +76,8 @@ def default_summary_window(
     return the just-completed 24h FX session (stepping back over weekend rollovers
     to Friday's completed session). Otherwise return [prev_rollover, now].
     """
+    if now.tzinfo is None:
+        raise SafetyError("now must be timezone-aware")
     tz = _load_zone(tz_name)
     now_utc = now.astimezone(UTC)
     prev_rollover = trading_day_start(now_utc, tz_name, reset_hour)
@@ -109,6 +111,15 @@ def _opt_dec(tx: dict, field: str) -> Decimal:
         return dec(value)
     except (ArithmeticError, SafetyError):
         raise SafetyError(f"Invalid numeric field {field} in broker transaction") from None
+
+
+def _opt_fee_dec(tx: dict, field: str) -> Decimal:
+    # OANDA v20 represents charged fees (commission, guaranteedExecutionFee) as
+    # non-negative quantities that reduce account balance.
+    value = _opt_dec(tx, field)
+    if value < 0:
+        raise SafetyError(f"Unexpected negative fee in broker transaction field {field}")
+    return value
 
 
 def _normalize_fill(
@@ -188,6 +199,7 @@ async def _fetch_period_pnl_impl(
             "from": format_rfc3339(start_utc),
             "to": format_rfc3339(end_utc),
             "type": PNL_TRANSACTION_TYPES,
+            "pageSize": 1000,
         },
     )
     pages = summary.get("pages")
@@ -253,8 +265,8 @@ async def _fetch_period_pnl_impl(
             if tx_type == "ORDER_FILL":
                 pl = _opt_dec(tx, "pl")
                 fin = _opt_dec(tx, "financing")
-                comm = _opt_dec(tx, "commission")
-                gfee = _opt_dec(tx, "guaranteedExecutionFee")
+                comm = _opt_fee_dec(tx, "commission")
+                gfee = _opt_fee_dec(tx, "guaranteedExecutionFee")
                 trading_pl += pl
                 financing += fin
                 commission += comm
@@ -281,7 +293,7 @@ async def _fetch_period_pnl_impl(
                 dividend_adjustment += _opt_dec(tx, "dividendAdjustment")
 
     net_realized_pl = (
-        trading_pl + financing + commission + guaranteed_execution_fee + dividend_adjustment
+        trading_pl + financing + dividend_adjustment - commission - guaranteed_execution_fee
     )
     return {
         "trading_pl": trading_pl,

@@ -411,7 +411,7 @@ def test_compute_daily_loss_modes(realized, unrealized, mode, expected):
 async def test_fetch_period_pnl_sums_all_types_across_pages_and_ignores_untrusted_host():
     client = OANDAClient(Settings(api_token="fake-test-token", account_id="test-account"))
     try:
-        respx.get(BASE + ACCOUNT + "/transactions").mock(
+        tx_route = respx.get(BASE + ACCOUNT + "/transactions").mock(
             return_value=httpx.Response(
                 200,
                 json={
@@ -429,8 +429,9 @@ async def test_fetch_period_pnl_sums_all_types_across_pages_and_ignores_untruste
                     "type": "ORDER_FILL",
                     "pl": "-40.25",
                     "financing": "-1.10",
-                    "commission": "-0.50",
-                    "guaranteedExecutionFee": "-0.15",
+                    # OANDA v20 represents charged fees as positive quantities that reduce balance.
+                    "commission": "0.50",
+                    "guaranteedExecutionFee": "0.15",
                     "tradeOpened": None,
                     "tradesClosed": [{"tradeID": "1"}],
                     "accountBalance": "999999",
@@ -472,11 +473,12 @@ async def test_fetch_period_pnl_sums_all_types_across_pages_and_ignores_untruste
         start = datetime(2026, 1, 14, 22, 0, tzinfo=UTC)
         end = datetime(2026, 1, 15, 10, 0, tzinfo=UTC)
         res = await fetch_period_pnl(client, start, end, fail_on_truncation=True)
+        assert tx_route.calls[0].request.url.params["pageSize"] == "1000"
         assert idrange.call_count == 2
         assert res["trading_pl"] == Decimal("-30.25")
         assert res["financing"] == Decimal("-3.10")
-        assert res["commission"] == Decimal("-0.50")
-        assert res["guaranteed_execution_fee"] == Decimal("-0.15")
+        assert res["commission"] == Decimal("0.50")
+        assert res["guaranteed_execution_fee"] == Decimal("0.15")
         assert res["dividend_adjustment"] == Decimal("3.00")
         assert res["net_realized_pl"] == Decimal("-31.00")
         assert res["fill_count"] == 2
@@ -488,6 +490,41 @@ async def test_fetch_period_pnl_sums_all_types_across_pages_and_ignores_untruste
         assert "accountID" not in res["fills"][0]
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("field", ["commission", "guaranteedExecutionFee"])
+async def test_fetch_period_pnl_rejects_unexpected_negative_fees(field):
+    client = OANDAClient(Settings(api_token="fake-test-token", account_id="test-account"))
+    start = datetime(2026, 1, 14, 22, 0, tzinfo=UTC)
+    end = datetime(2026, 1, 15, 10, 0, tzinfo=UTC)
+    _mock_pnl([{"id": "1", "type": "ORDER_FILL", "pl": "0", field: "-0.50"}])
+    try:
+        with pytest.raises(SafetyError, match=f"Unexpected negative fee.*{field}"):
+            await fetch_period_pnl(client, start, end, fail_on_truncation=True)
+    finally:
+        await client.close()
+
+
+async def test_positive_fees_increase_daily_loss_and_trigger_cap(broker, intent_data):
+    # Trading P&L is -45 (under 50 cap), but positive fees (4 + 2 = 6) push net loss to 51 >= 50!
+    broker.account["unrealizedPL"] = "0"
+    _mock_pnl(
+        [
+            {
+                "id": "1",
+                "type": "ORDER_FILL",
+                "pl": "-45.00",
+                "commission": "4.00",
+                "guaranteedExecutionFee": "2.00",
+            }
+        ]
+    )
+    service = _service_with(broker, max_daily_loss=Decimal("50"))
+    try:
+        with pytest.raises(SafetyError, match=r"Daily loss \(51\.00 .*reached MAX_DAILY_LOSS"):
+            await service.orders.prepare(OrderIntent(**intent_data))
+    finally:
+        await service.client.close()
 
 
 async def test_fetch_period_pnl_fails_closed_on_truncation_and_broker_errors():
@@ -710,7 +747,7 @@ def test_launch_mcp_sources_optional_guardrails_and_preserves_practice_invariant
     creds = tmp_path / "practice.env"
     creds.write_text("OANDA_API_TOKEN=tok-test\nOANDA_ACCOUNT_ID=acct-test\n")
 
-    def run_launcher(extra_env):
+    def run_launcher(extra_env, check=True):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(tmp_path),
@@ -723,8 +760,10 @@ def test_launch_mcp_sources_optional_guardrails_and_preserves_practice_invariant
             capture_output=True,
             text=True,
             env=env,
-            check=True,
+            check=check,
         )
+        if not check:
+            return proc
         out = {}
         for line in proc.stdout.splitlines():
             if "=" in line:
@@ -732,18 +771,46 @@ def test_launch_mcp_sources_optional_guardrails_and_preserves_practice_invariant
                 out[k] = v
         return out
 
-    # 1. Missing guardrails.env is optional; caller's OANDA_TRADING_DISABLED=0 is preserved.
-    env_no_file = run_launcher(
-        {
-            "OANDA_CONFIG_FILE": str(tmp_path / "missing.env"),
-            "OANDA_TRADING_DISABLED": "0",
-        }
-    )
+    # 1. Absent non-symlink default guardrails.env is skipped; caller's 0 is preserved.
+    env_no_file = run_launcher({"OANDA_TRADING_DISABLED": "0"})
     assert env_no_file["OANDA_ENV"] == "practice"
     assert "OANDA_ALLOW_LIVE" not in env_no_file
     assert env_no_file["OANDA_TRADING_DISABLED"] == "0"
 
-    # 2. guardrails.env exports caps and CANNOT relax practice-only safety.
+    # 2. Explicitly set OANDA_CONFIG_FILE that is missing or a dangling symlink fails closed.
+    missing_explicit = run_launcher(
+        {"OANDA_CONFIG_FILE": str(tmp_path / "missing.env"), "OANDA_TRADING_DISABLED": "0"},
+        check=False,
+    )
+    assert missing_explicit.returncode == 1
+
+    dangling_explicit = tmp_path / "dangling-explicit.env"
+    dangling_explicit.symlink_to(tmp_path / "no-such-target")
+    dangling_explicit_res = run_launcher(
+        {"OANDA_CONFIG_FILE": str(dangling_explicit), "OANDA_TRADING_DISABLED": "0"},
+        check=False,
+    )
+    assert dangling_explicit_res.returncode == 1
+
+    # 3. Dangling symlink or unreadable file at default path fails closed.
+    default_cfg_dir = tmp_path / ".config" / "oanda-mcp"
+    default_cfg_dir.mkdir(parents=True)
+    default_guardrails = default_cfg_dir / "guardrails.env"
+    default_guardrails.symlink_to(tmp_path / "missing-default-target")
+    dangling_default_res = run_launcher({"OANDA_TRADING_DISABLED": "0"}, check=False)
+    assert dangling_default_res.returncode == 1
+    default_guardrails.unlink()
+
+    default_guardrails.write_text("MAX_DAILY_LOSS=50\n")
+    default_guardrails.chmod(0o000)
+    try:
+        unreadable_default_res = run_launcher({"OANDA_TRADING_DISABLED": "0"}, check=False)
+        assert unreadable_default_res.returncode == 1
+    finally:
+        default_guardrails.chmod(0o600)
+        default_guardrails.unlink()
+
+    # 4. guardrails.env exports caps and CANNOT relax practice-only safety.
     guardrails = tmp_path / "guardrails.env"
     guardrails.write_text(
         "ALLOWED_INSTRUMENTS=EUR_USD,GBP_USD\n"
@@ -765,7 +832,17 @@ def test_launch_mcp_sources_optional_guardrails_and_preserves_practice_invariant
     assert "OANDA_ALLOW_LIVE" not in env_with_file
     assert env_with_file["OANDA_TRADING_DISABLED"] == "0"
 
-    # 3. guardrails.env can act as an emergency universal kill switch even when caller passed 0.
+    # 5. guardrails.env can ONLY disable trading (0 -> 1), NEVER enable for a read-only caller.
+    guardrails.write_text("OANDA_TRADING_DISABLED=0\n")
+    assert run_launcher({"OANDA_CONFIG_FILE": str(guardrails)})["OANDA_TRADING_DISABLED"] == "1"
+    assert (
+        run_launcher({"OANDA_CONFIG_FILE": str(guardrails), "OANDA_TRADING_DISABLED": "1"})[
+            "OANDA_TRADING_DISABLED"
+        ]
+        == "1"
+    )
+
+    # 6. guardrails.env can act as an emergency universal kill switch even when caller passed 0.
     guardrails.write_text("OANDA_TRADING_DISABLED=1\nMAX_DAILY_LOSS=50\n")
     env_kill = run_launcher(
         {
