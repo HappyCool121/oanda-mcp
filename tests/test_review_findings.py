@@ -1,7 +1,7 @@
 """One reproduction per finding in REVIEW-realtime.md (review of 6cb87a9).
 
-Each test encodes the reviewer's failing scenario; see REPORT-realtime.md for which
-failed on 6cb87a9 and how.
+Each test encodes the reviewer's failing scenario: each one failed on 6cb87a9
+and passes after the fix.
 """
 
 import asyncio
@@ -547,7 +547,7 @@ def test_p3_2_caches_stay_inside_and_go_live_creates_launchagents():
     script = (ROOT / "deploy" / "install.sh").read_text()
     for variable in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "UV_PYTHON_INSTALL_DIR"):
         assert f'export {variable}="$home_dir/' in script
-    report = (ROOT / "REPORT-realtime.md").read_text()
+    report = (ROOT / "docs" / "DEPLOY.md").read_text()
     assert "mkdir -p ~/Library/LaunchAgents" in report
 
 

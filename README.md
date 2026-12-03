@@ -165,7 +165,7 @@ The precheck fails closed. A missing, corrupt, unreadable or locked database is 
 
 ### Stable install
 
-`deploy/install.sh <full-sha>` resolves the physical destination (symlinks followed) and installs only into `~/.local/share/oanda-mcp` or a directory inside it. It refuses a symlinked install tree or symlinked write targets, and `OANDA_MCP_INSTALL_DRY_RUN=1` validates without writing. It keeps uv/pip caches, config and any Python uv downloads inside it, and installs one pinned commit into `~/.local/share/oanda-mcp/releases/<sha>` with its own venv. It switches `current`, and copies `launch-listener`, `launch-mcp` and `check-stale` into `~/.local/share/oanda-mcp/bin/`. `deploy/launchd/com.orca.oanda-listener.plist.template` is the LaunchAgent. See `REPORT-realtime.md` for the go-live steps.
+`deploy/install.sh <full-sha>` resolves the physical destination (symlinks followed) and installs only into `~/.local/share/oanda-mcp` or a directory inside it. It refuses a symlinked install tree or symlinked write targets, and `OANDA_MCP_INSTALL_DRY_RUN=1` validates without writing. It keeps uv/pip caches, config and any Python uv downloads inside it, and installs one pinned commit into `~/.local/share/oanda-mcp/releases/<sha>` with its own venv. It switches `current`, and copies `launch-listener`, `launch-mcp` and `check-stale` into `~/.local/share/oanda-mcp/bin/`. `deploy/launchd/com.orca.oanda-listener.plist.template` is the LaunchAgent. See `docs/DEPLOY.md` for the go-live steps.
 
 ### Intent language
 
