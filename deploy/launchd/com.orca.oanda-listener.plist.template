@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  oanda-listener LaunchAgent template. launchd does not expand ~ or $HOME:
+  replace __HOME__ with your home directory, e.g.
+    sed "s#__HOME__#$HOME#g" com.orca.oanda-listener.plist.template \
+      > ~/Library/LaunchAgents/com.orca.oanda-listener.plist
+  No credentials here: launch-listener reads ~/.config/oanda-mcp/practice.env.
+  Environment proven by the Step 0 delivery test (env -i HOME PATH=/usr/bin:/bin):
+  only HOME and a minimal PATH are needed, plus the absolute Orca CLI path.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.orca.oanda-listener</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>__HOME__/.local/share/oanda-mcp/bin/launch-listener</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin</string>
+        <key>OANDA_ENV</key>
+        <string>practice</string>
+        <key>ORCA_CLI_COMMAND</key>
+        <string>/Applications/Orca.app/Contents/Resources/bin/orca</string>
+        <key>OANDA_LISTENER_DB</key>
+        <string>__HOME__/.local/share/oanda-mcp/listener.sqlite3</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- Wait 10s between restarts if the process exits (e.g. credentials missing). -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+
+    <key>WorkingDirectory</key>
+    <string>__HOME__/.local/share/oanda-mcp</string>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/oanda-listener/listener.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/oanda-listener/listener.err.log</string>
+</dict>
+</plist>

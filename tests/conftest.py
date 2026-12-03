@@ -59,6 +59,13 @@ def isolated_environment(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def isolated_listener_db(isolated_environment, monkeypatch, tmp_path):
+    # Tests never touch ~/.local/share/oanda-mcp or a real Orca CLI.
+    monkeypatch.setenv("OANDA_LISTENER_DB", str(tmp_path / "listener.sqlite3"))
+    monkeypatch.setenv("ORCA_CLI_COMMAND", "/nonexistent/orca-for-tests")
+
+
+@pytest.fixture(autouse=True)
 def no_network(request):
     if request.node.get_closest_marker("integration"):
         yield
@@ -93,7 +100,7 @@ async def broker():
             "pl": "100",
             "marginUsed": "100",
             "marginAvailable": "100000",
-            "marginRate": "0.02",
+            "hedgingEnabled": False,
             "positionValue": "0",
             "openTradeCount": 1,
             "openPositionCount": 1,
@@ -167,8 +174,11 @@ async def broker():
         result = {"orderCreateTransaction": {"id": "101"}, "relatedTransactionIDs": ["101"]}
         if order["type"] == "MARKET":
             result["orderFillTransaction"] = {
+                "id": "102",
                 "orderID": "101",
-                "price": state.ask,
+                "type": "ORDER_FILL",
+                "units": order["units"],
+                "price": state.ask if not order["units"].startswith("-") else state.bid,
                 "tradeOpened": {"tradeID": "102"},
             }
             result["relatedTransactionIDs"].append("102")

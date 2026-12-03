@@ -6,16 +6,18 @@ State is process-local. One server process per account is required in v1.
 import asyncio
 import copy
 import secrets
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
-from .client import OANDAClient
+from .client import RECONCILE, OANDAClient, UnknownMutation
 from .instruments import Instruments
-from .models import Absolute, Distance, OrderIntent, RiskReward
-from .pricing import dec, price, reference, require_fresh, round_price
+from .models import Absolute, Distance, OrderIntent, RiskReward, Size
+from .outcomes import execution_result
+from .pricing import dec, price, reference, require_fresh, round_price, timestamp
 from .safety import SafetyError, mutation_allowed
-from .sizing import calculate_size, conversion, validate_limits
+from .sizing import calculate_size, conversion, risk_budget, validate_limits
 
 
 def resolve_exits(intent: OrderIntent, entry: Decimal, precision: int):
@@ -62,11 +64,47 @@ def validate_entry(order_type, direction, entry, quote):
         raise SafetyError("Stop buy must be >= ask; stop sell must be <= bid")
 
 
+def validate_market_stop(direction, stop, quote):
+    if (direction == "buy" and stop >= quote["bid"]) or (
+        direction == "sell" and stop <= quote["ask"]
+    ):
+        raise SafetyError("Market stop is crossed at the exit-side quote")
+
+
+def model_prices(direction, entry, bound, stop, take, precision):
+    if bound is None:
+        return entry, entry
+    try:
+        bound = dec(bound)
+    except ArithmeticError:
+        raise SafetyError("Invalid order price bound") from None
+    adverse = bound >= entry if direction == "buy" else bound <= entry
+    if not adverse or bound <= 0 or round_price(bound, precision) != bound:
+        raise SafetyError("Order price bound is invalid or entry is beyond the bound")
+    validate_sides(direction, bound, stop, take)
+    return bound, max(entry, bound)
+
+
+def require_valid_expiry(order, now):
+    if order["timeInForce"] == "GTD":
+        try:
+            expiry = timestamp(order["gtdTime"])
+        except (KeyError, AttributeError, ValueError):
+            raise SafetyError("GTD order requires a valid expiry") from None
+        if expiry <= now:
+            raise SafetyError("Pending order expiry has passed; prepare a fresh order")
+
+
+def pending_time_in_force(order):
+    return order.get("timeInForce", "GTD" if order.get("gtdTime") else "GTC")
+
+
 @dataclass
 class Prepared:
     payload: dict
     preview: dict
     expires_at: datetime
+    size: Size | None
     used: bool = False
 
 
@@ -78,6 +116,7 @@ class Orders:
         self.clock = clock or (lambda: datetime.now(UTC))
         self.tokens: dict[str, Prepared] = {}
         self.recent: dict[tuple, datetime] = {}
+        self.unresolved: set[tuple] = set()
         self.lock = asyncio.Lock()
 
     def prune(self):
@@ -95,6 +134,7 @@ class Orders:
 
     async def duplicate(self, instrument, direction, entry, exclude_id=None):
         self.prune()
+        self.require_resolved(("entry", instrument))
         key = self.fingerprint(instrument, direction, entry)
         if key in self.recent:
             raise SafetyError("Duplicate logical order within duplicate window")
@@ -110,11 +150,72 @@ class Orders:
                     "Duplicate live pending order for instrument, direction and price"
                 )
 
-    async def build(self, intent: OrderIntent, exclude_id=None):
+    def require_resolved(self, scope):
+        if scope in self.unresolved:
+            raise SafetyError(f"Duplicate action blocked by unresolved mutation. {RECONCILE}")
+
+    @asynccontextmanager
+    async def write_guard(self, scope):
+        self.require_resolved(scope)
+        try:
+            yield
+        except (UnknownMutation, asyncio.CancelledError):
+            self.unresolved.add(scope)
+            raise
+
+    def record_outcome(self, scope, result):
+        if result["reconciliation_required"]:
+            self.unresolved.add(scope)
+
+    async def position_effect(self, order, account_snapshot):
+        raw = await self.client.get("/openPositions")
+        account_version = account_snapshot.get("lastTransactionID")
+        position_version = raw.get("lastTransactionID")
+        if account_version and position_version and account_version != position_version:
+            raise SafetyError("Account changed during preflight; prepare again")
+        position = next(
+            (row for row in raw["positions"] if row["instrument"] == order["instrument"]), None
+        )
+        sides = {}
+        for side in ("long", "short"):
+            data = position[side] if position is not None else {"units": "0"}
+            sides[side] = {
+                "units": abs(dec(data["units"])),
+                "trade_ids": sorted(data.get("tradeIDs") or []),
+            }
+        units = dec(order["units"])
+        opposite = sides["short" if units > 0 else "long"]["units"]
+        mode = account_snapshot["account"].get("hedgingEnabled")
+        if mode is not None and type(mode) is not bool:
+            raise SafetyError("Invalid account hedging mode")
+        policy = order["positionFill"]
+        if policy == "DEFAULT":
+            if mode is None and opposite:
+                raise SafetyError("Account hedging mode unavailable for existing exposure")
+            policy = "OPEN_ONLY" if mode is True else "REDUCE_FIRST"
+        if policy not in {"OPEN_ONLY", "REDUCE_FIRST", "REDUCE_ONLY"}:
+            raise SafetyError("Unsupported position fill policy")
+        reduction = 0 if policy == "OPEN_ONLY" else min(abs(units), opposite)
+        return {
+            "hedging_enabled": mode,
+            "position_fill": order["positionFill"],
+            "effective_position_fill": policy
+            if mode is not None or order["positionFill"] != "DEFAULT"
+            else None,
+            "existing_position": sides,
+            "estimated_units_reduced": reduction,
+            "estimated_units_opened": 0 if policy == "REDUCE_ONLY" else abs(units) - reduction,
+            "note": (
+                "On-fill exits apply to newly opened trades only. Exposure may change before fill."
+            ),
+        }
+
+    async def build(self, intent: OrderIntent, original=None):
         spec, alias_note = await self.instruments.resolve(intent.instrument)
         quote = await price(self.client, spec, self.clock())
         require_fresh(quote)
-        account = (await self.client.get("/summary"))["account"]
+        account_snapshot = await self.client.get("/summary")
+        account = account_snapshot["account"]
         reference_used = {"kind": "executable_quote", "timestamp": quote["timestamp"]}
         if intent.order_type == "market":
             entry = quote["ask"] if intent.direction == "buy" else quote["bid"]
@@ -125,14 +226,10 @@ class Orders:
             entry, reference_used = await reference(self.client, spec, intent.entry)
         validate_entry(intent.order_type, intent.direction, entry, quote)
         stop, take = resolve_exits(intent, entry, spec.display_precision)
-        units, risk = calculate_size(intent.size, entry, stop, spec, account, quote, self.settings)
-        await self.duplicate(spec.name, intent.direction, entry, exclude_id)
-        require_fresh(quote, self.clock(), self.settings.stale_data_seconds)
-        signed = units if intent.direction == "buy" else -units
+        sign = 1 if intent.direction == "buy" else -1
         order = {
             "type": intent.order_type.upper(),
             "instrument": spec.name,
-            "units": str(signed),
             "positionFill": "DEFAULT",
             "timeInForce": "FOK" if intent.order_type == "market" else "GTD",
             "stopLossOnFill": {"price": str(stop), "timeInForce": "GTC"},
@@ -140,18 +237,59 @@ class Orders:
         if take is not None:
             order["takeProfitOnFill"] = {"price": str(take), "timeInForce": "GTC"}
         if intent.order_type == "market":
+            validate_market_stop(intent.direction, stop, quote)
             drift = self.settings.price_drift_tolerance * Decimal(1).scaleb(spec.pip_location)
-            bound = entry + (drift if intent.direction == "buy" else -drift)
-            if bound <= 0:
-                raise SafetyError("Price bound is not positive")
-            order["priceBound"] = str(round_price(bound, spec.display_precision))
-        else:
-            expiry = intent.expires_at or self.clock() + timedelta(
-                seconds=self.settings.default_order_expiry
+            bound = (entry + sign * drift).quantize(
+                Decimal(1).scaleb(-spec.display_precision),
+                rounding=ROUND_FLOOR if sign > 0 else ROUND_CEILING,
             )
-            if expiry <= self.clock():
-                raise SafetyError("Order expiry must be in the future")
-            order.update(price=str(entry), gtdTime=expiry.isoformat())
+            order["priceBound"] = str(bound)
+        else:
+            order["price"] = str(entry)
+            if original and intent.expires_at is None:
+                order["timeInForce"] = pending_time_in_force(original)
+                if order["timeInForce"] == "GTD" and original.get("gtdTime"):
+                    order["gtdTime"] = original["gtdTime"]
+            else:
+                expiry = intent.expires_at or self.clock() + timedelta(
+                    seconds=self.settings.default_order_expiry
+                )
+                order["gtdTime"] = expiry.isoformat()
+            if order["timeInForce"] not in {"GTC", "GFD", "GTD"}:
+                raise SafetyError("Unsupported pending order time-in-force")
+            if original:
+                for key in (
+                    "positionFill",
+                    "clientExtensions",
+                    "tradeClientExtensions",
+                    "triggerCondition",
+                ):
+                    if original.get(key) is not None:
+                        order[key] = original[key]
+                if original.get("priceBound") is not None:
+                    if order["type"] != "STOP":
+                        raise SafetyError("Only STOP replacements support a price bound")
+                    order["priceBound"] = original["priceBound"]
+        require_valid_expiry(order, self.clock())
+        risk_entry, notional_entry = model_prices(
+            intent.direction, entry, order.get("priceBound"), stop, take, spec.display_precision
+        )
+        loss = conversion(quote, spec, account, "accountLoss")
+        worst_loss = abs(risk_entry - stop) * loss
+        budget = risk_budget(intent.size, account, self.settings)
+        units = calculate_size(intent.size, worst_loss, budget, spec, self.settings)
+        notional, margin = validate_limits(
+            units, notional_entry, worst_loss, spec, account, quote, self.settings, budget
+        )
+        if original and units != abs(dec(original["units"])):
+            raise SafetyError("Replacement quantity cannot be represented at instrument precision")
+        order["units"] = str(sign * units)
+        await self.duplicate(
+            spec.name, intent.direction, entry, original["id"] if original else None
+        )
+        effect = await self.position_effect(order, account_snapshot)
+        require_fresh(quote, self.clock(), self.settings.stale_data_seconds)
+        require_valid_expiry(order, self.clock())
         rr = abs(take - entry) / abs(entry - stop) if take is not None else None
         preview = {
             "instrument": spec.name,
@@ -163,20 +301,30 @@ class Orders:
             "take_profit": take,
             "stop_loss": stop,
             "quantity": units,
-            "risk_amount": risk,
+            "risk_amount": units * abs(entry - stop) * loss,
+            "modeled_adverse_entry": risk_entry,
+            "modeled_stop_risk": units * worst_loss,
+            "modeled_notional_entry": notional_entry,
+            "modeled_notional": notional,
+            "modeled_margin": margin,
+            "risk_budget": budget,
+            "position_effect": effect,
             "currency": account["currency"],
             "risk_reward": rr,
             "market_price_at_prepare": quote["ask"] if intent.direction == "buy" else quote["bid"],
-            "status": "awaiting confirmation",
+            "status": "preflight validated" if original else "awaiting confirmation",
         }
         return {"order": order}, preview
 
     async def prepare(self, intent: OrderIntent):
         # Preparation is read-only even with the kill switch engaged.
+        intent = intent.model_copy(deep=True)
         payload, preview = await self.build(intent)
         token = secrets.token_urlsafe(32)
         expiry = self.clock() + timedelta(seconds=self.settings.confirmation_ttl_seconds)
-        self.tokens[token] = Prepared(copy.deepcopy(payload), copy.deepcopy(preview), expiry)
+        self.tokens[token] = Prepared(
+            copy.deepcopy(payload), copy.deepcopy(preview), expiry, intent.size
+        )
         return {
             "preview": preview,
             "preview_table": preview_table(preview),
@@ -216,27 +364,55 @@ class Orders:
             validate_sides(
                 preview["direction"], entry, preview["stop_loss"], preview["take_profit"]
             )
-            if payload["order"].get("gtdTime"):
-                if datetime.fromisoformat(payload["order"]["gtdTime"]) <= self.clock():
-                    raise SafetyError("Pending order expiry has passed; prepare a fresh order")
-            account = (await self.client.get("/summary"))["account"]
-            per_unit = abs(entry - preview["stop_loss"]) * conversion(
+            order = payload["order"]
+            if order["type"] == "MARKET":
+                validate_market_stop(preview["direction"], preview["stop_loss"], quote)
+            require_valid_expiry(order, self.clock())
+            account_snapshot = await self.client.get("/summary")
+            account = account_snapshot["account"]
+            if account["currency"] != preview["currency"]:
+                raise SafetyError("Account currency changed; prepare again")
+            risk_entry, notional_entry = model_prices(
+                preview["direction"],
+                entry,
+                order.get("priceBound"),
+                preview["stop_loss"],
+                preview["take_profit"],
+                spec.display_precision,
+            )
+            per_unit = abs(risk_entry - preview["stop_loss"]) * conversion(
                 quote, spec, account, "accountLoss"
             )
+            budget = min(preview["risk_budget"], risk_budget(prepared.size, account, self.settings))
             validate_limits(
-                preview["quantity"], entry, per_unit, spec, account, quote, self.settings
+                preview["quantity"],
+                max(notional_entry, preview["modeled_notional_entry"]),
+                per_unit,
+                spec,
+                account,
+                quote,
+                self.settings,
+                budget,
             )
             await self.duplicate(preview["instrument"], preview["direction"], preview["entry"])
+            effect = await self.position_effect(order, account_snapshot)
+            if effect != preview["position_effect"]:
+                raise SafetyError("Position exposure or hedging mode changed; prepare again")
             if prepared.expires_at <= self.clock():
                 raise SafetyError("Expired confirmation token during revalidation; prepare again")
             require_fresh(quote, self.clock(), self.settings.stale_data_seconds)
+            require_valid_expiry(order, self.clock())
             # Reserve before POST: a timeout is ambiguous, not permission to resubmit.
             key = self.fingerprint(preview["instrument"], preview["direction"], preview["entry"])
             self.recent[key] = self.clock() + timedelta(
                 seconds=self.settings.duplicate_window_seconds
             )
-            raw = await self.client.mutate("POST", "/orders", payload)
-            return execution_result(raw)
+            scope = ("entry", spec.name)
+            async with self.write_guard(scope):
+                raw = await self.client.mutate("POST", "/orders", payload)
+                result = execution_result(raw, order)
+                self.record_outcome(scope, result)
+            return result
 
 
 def preview_table(preview: dict):
@@ -251,40 +427,25 @@ def preview_table(preview: dict):
             "stop_loss",
             "quantity",
             "risk_amount",
+            "modeled_adverse_entry",
+            "modeled_stop_risk",
+            "modeled_notional",
+            "modeled_margin",
             "currency",
             "risk_reward",
             "status",
         )
     ]
+    effect = preview["position_effect"]
+    for key in (
+        "hedging_enabled",
+        "effective_position_fill",
+        "estimated_units_reduced",
+        "estimated_units_opened",
+        "note",
+    ):
+        rows.append((key, effect[key]))
     rows.insert(3, ("reference_used", preview["reference_used"]["kind"]))
     return "| Field | Value |\n| --- | --- |\n" + "\n".join(
         f"| {key} | {value if value is not None else 'none'} |" for key, value in rows
     )
-
-
-def execution_result(raw: dict):
-    created = raw.get("orderCreateTransaction", {})
-    fill = raw.get("orderFillTransaction", {})
-    status = "unknown"
-    if created:
-        status = "pending"
-    if fill:
-        status = "filled"
-    if raw.get("orderCancelTransaction"):
-        status = "cancelled"
-    if raw.get("orderRejectTransaction"):
-        status = "rejected"
-    trades = []
-    if fill.get("tradeOpened"):
-        trades.append(fill["tradeOpened"]["tradeID"])
-    trades.extend(t["tradeID"] for t in fill.get("tradesClosed", []))
-    if fill.get("tradeReduced"):
-        trades.append(fill["tradeReduced"]["tradeID"])
-    return {
-        "status": status,
-        "order_id": created.get("id") or fill.get("orderID"),
-        "trade_ids": trades,
-        "fill_price": fill.get("price"),
-        "related_transaction_ids": raw.get("relatedTransactionIDs", []),
-        "broker_response": raw,
-    }

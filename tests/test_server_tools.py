@@ -23,10 +23,19 @@ TOOLS = {
     "cancel_order",
     "modify_position",
     "close_position",
+    "get_transactions",
+    "get_trade_history",
+    "subscribe_events",
+    "list_event_subscriptions",
+    "unsubscribe_events",
+    "set_price_alert",
+    "list_price_alerts",
+    "cancel_price_alert",
+    "listener_status",
 }
 
 
-async def test_real_stdio_starts_and_lists_all_twelve_tools():
+async def test_real_stdio_starts_and_lists_all_tools():
     env = {key: value for key, value in os.environ.items() if not key.startswith("OANDA_")}
     params = StdioServerParameters(command=sys.executable, args=["-m", "oanda_mcp.server"], env=env)
     with anyio.fail_after(30):
@@ -35,7 +44,7 @@ async def test_real_stdio_starts_and_lists_all_twelve_tools():
                 await session.initialize()
                 tools = (await session.list_tools()).tools
                 assert {tool.name for tool in tools} == TOOLS
-                assert len(tools) == 12
+                assert len(tools) == len(TOOLS)
                 by_name = {tool.name: tool for tool in tools}
                 assert by_name["prepare_order"].annotations.readOnlyHint is True
                 assert by_name["place_order"].annotations.destructiveHint is True

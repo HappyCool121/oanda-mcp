@@ -9,15 +9,36 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic_core import to_jsonable_python
 
+from . import history
 from .client import OANDAClient
 from .config import Settings
 from .logging_utils import configure_logging
 from .models import CandleQuery, OrderIntent
+from .realtime.alerts import TRIGGER_RULE, best, crossed
+from .realtime.config import db_path_from_env
+from .realtime.health import listener_status as read_listener_status
+from .realtime.store import EVENT_KINDS, Store
 from .service import TradingService
 
 
-def create_server(settings: Settings | None = None):
+def create_server(settings: Settings | None = None, store_path=None):
     service = TradingService(OANDAClient(settings or Settings.from_env()))
+    stores = {}
+
+    def event_store() -> Store:
+        # Opened lazily so trading tools never touch the listener database. It is
+        # created (or checked) bound to this server's environment and account, and the
+        # listener is practice-only, so a live server never touches it.
+        if "store" not in stores:
+            settings_now = service.client.settings
+            if settings_now.environment != "practice":
+                raise ValueError("Listener tools are practice-only (OANDA_ENV=practice)")
+            stores["store"] = Store(
+                store_path or db_path_from_env(),
+                binding=(settings_now.environment, settings_now.account_id),
+                create=True,
+            )
+        return stores["store"]
 
     @asynccontextmanager
     async def lifespan(app):
@@ -25,6 +46,8 @@ def create_server(settings: Settings | None = None):
             yield {"service": service}
         finally:
             await service.client.close()
+            if "store" in stores:
+                stores["store"].close()
 
     app = FastMCP(
         "OANDA execution (practice-first)",
@@ -38,6 +61,10 @@ def create_server(settings: Settings | None = None):
         ),
     )
     read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
+    local_read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+    local_write = ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+    )
     write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
 
     def clean(value):
@@ -72,6 +99,107 @@ def create_server(settings: Settings | None = None):
     async def get_positions(instrument: str | None = None) -> dict:
         """Open long/short positions with average prices, unrealized P&L and trade IDs."""
         return clean(await service.get_positions(instrument))
+
+    @app.tool(annotations=read)
+    async def get_transactions(
+        since_id: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        types: list[str] | None = None,
+        limit: int = 100,
+    ) -> dict:
+        """Account transactions after since_id OR in [start, end]; filter by OANDA types
+        (e.g. ORDER_FILL, ORDER_CANCEL); limit 1-1000. Balance/account fields are removed."""
+        return clean(
+            await history.get_transactions(service.client, since_id, start, end, types, limit)
+        )
+
+    @app.tool(annotations=read)
+    async def get_trade_history(instrument: str | None = None, count: int = 50) -> dict:
+        """Closed trades, newest first, with realized P&L; optional instrument; count 1-500."""
+        name = (await service.instruments.resolve(instrument))[0].name if instrument else None
+        return clean(await history.get_trade_history(service.client, name, count))
+
+    @app.tool(
+        annotations=local_write,
+        description=(
+            "Send real-time OANDA events to an Orca bot, optionally to one chat id from "
+            "`orca bot chats`. Filters are optional; omitted means everything. event_kinds: "
+            + ", ".join(sorted(EVENT_KINDS))
+            + ". Touches only the local listener database."
+        ),
+    )
+    async def subscribe_events(
+        bot: str,
+        chat_id: str | None = None,
+        event_kinds: list[str] | None = None,
+        instruments: list[str] | None = None,
+    ) -> dict:
+        names = None
+        if instruments:
+            names = [(await service.instruments.resolve(item))[0].name for item in instruments]
+        return {"subscription": event_store().add_subscription(bot, chat_id, event_kinds, names)}
+
+    @app.tool(annotations=local_read)
+    async def list_event_subscriptions(bot: str | None = None) -> dict:
+        """Event subscriptions (who receives which listener events), optionally for one bot."""
+        return {"subscriptions": event_store().list_subscriptions(bot)}
+
+    @app.tool(annotations=local_write)
+    async def unsubscribe_events(subscription_id: int) -> dict:
+        """Remove one event subscription by id (see list_event_subscriptions)."""
+        removed = event_store().remove_subscription(subscription_id)
+        return {"removed": removed, "subscription_id": subscription_id}
+
+    @app.tool(
+        annotations=local_write,
+        description="Set a one-shot price alert. "
+        + TRIGGER_RULE
+        + " Optional expires_at, note, and recipient bot (+ chat_id); without a bot it goes to "
+        "event subscribers that accept 'price_alert'. The oanda-listener process watches it.",
+    )
+    async def set_price_alert(
+        instrument: str,
+        direction: Literal["above", "below"],
+        price: Decimal,
+        note: str | None = None,
+        expires_at: datetime | None = None,
+        bot: str | None = None,
+        chat_id: str | None = None,
+    ) -> dict:
+        store = event_store()
+        spec, alias_note = await service.instruments.resolve(instrument)
+        alert = store.add_alert(spec.name, direction, price, note, expires_at, bot, chat_id)
+        result = {"alert": alert, "trigger_rule": TRIGGER_RULE, "alias_note": alias_note}
+        try:
+            raw = await service.client.get("/pricing", instruments=spec.name)
+            quote = raw["prices"][0]
+            bid, ask = best(quote.get("bids")), best(quote.get("asks"))
+            result["current"] = {"bid": str(bid), "ask": str(ask)}
+            result["already_met"] = crossed(alert, bid, ask)
+        except Exception:  # noqa: BLE001 - the alert is stored either way
+            result["current"] = None
+        return clean(result)
+
+    @app.tool(annotations=local_read)
+    async def list_price_alerts(
+        status: Literal["active", "triggered", "cancelled", "expired", "all"] = "active",
+    ) -> dict:
+        """Price alerts by status (default active), with trigger bid/ask once fired."""
+        store = event_store()
+        store.expire_alerts()
+        return {"alerts": store.list_alerts(status), "trigger_rule": TRIGGER_RULE}
+
+    @app.tool(annotations=local_write)
+    async def cancel_price_alert(alert_id: int) -> dict:
+        """Cancel one active price alert by id."""
+        return {"cancelled": event_store().cancel_alert(alert_id), "alert_id": alert_id}
+
+    @app.tool(annotations=local_read)
+    async def listener_status() -> dict:
+        """oanda-listener health: connection state, last OANDA heartbeat and transaction ID,
+        queued (undelivered) messages, active alerts, and whether it needs attention."""
+        return read_listener_status(event_store())
 
     @app.tool(annotations=read)
     async def prepare_order(intent: OrderIntent) -> dict:
